@@ -71,7 +71,60 @@ class MeshRouter(
     }
 
     /**
-     * Recebe um pacote de rede e decide o fluxo (processamento local, descarte, ou encaminhamento multi-hop).
+     * Envia um pacote de rede gerado localmente pelo aplicativo.
+     */
+    fun sendPacket(packet: JSONObject) {
+        try {
+            val msgId = packet.optString("msgId", "")
+            val receiverId = packet.optString("receiverId", "")
+            val isGroup = packet.optBoolean("isGroup", false)
+
+            if (msgId.isEmpty()) return
+
+            // Registra msgId para evitar re-processamento em caso de loop
+            processedMsgIds.add(msgId)
+
+            Log.d(TAG, "---------------------------------------------")
+            Log.d(TAG, "LOG DE ROTEAMENTO: Enviando mensagem local para o destino: $receiverId")
+
+            // Tenta encontrar um vizinho direto ativo
+            val directNeighbor = getDirectNeighbors().find { 
+                (it.id == receiverId || (receiverId.startsWith("p2p-") && it.connectionType == "WIFI_DIRECT")) && it.isDirectNeighbor && it.ipAddress != null 
+            }
+
+            if (directNeighbor != null) {
+                Log.d(TAG, "LOG DE ROTEAMENTO: Destinatário $receiverId é vizinho direto (${directNeighbor.name}). Transmitindo via TCP...")
+                transmitPacket(packet, directNeighbor.id)
+            } else if (isGroup) {
+                Log.d(TAG, "LOG DE ROTEAMENTO: Mensagem de grupo local. Transmitindo para todos os vizinhos diretos...")
+                val activeNeighbors = getDirectNeighbors().filter { it.isDirectNeighbor && it.ipAddress != null }
+                activeNeighbors.forEach { neighbor ->
+                    transmitPacket(packet, neighbor.id)
+                }
+            } else {
+                // Rota em cache ou Inundação de busca
+                val routeToDest = routeCache[receiverId]
+                if (routeToDest != null) {
+                    val nextHopId = routeToDest.nextHopNodeId
+                    Log.d(TAG, "LOG DE ROTEAMENTO: Rota encontrada. Encaminhando para próximo salto: $nextHopId")
+                    packet.put("nextHop", nextHopId)
+                    transmitPacket(packet, nextHopId)
+                } else {
+                    Log.d(TAG, "LOG DE ROTEAMENTO: Rota desconhecida para $receiverId. Inundando vizinhos diretos...")
+                    val activeNeighbors = getDirectNeighbors().filter { it.isDirectNeighbor && it.ipAddress != null }
+                    activeNeighbors.forEach { neighbor ->
+                        transmitPacket(packet, neighbor.id)
+                    }
+                }
+            }
+            Log.d(TAG, "---------------------------------------------")
+        } catch (e: Exception) {
+            Log.e(TAG, "Erro ao enviar pacote local no roteador", e)
+        }
+    }
+
+    /**
+     * Recebe um pacote de rede vindo do socket TCP externo e decide o fluxo.
      */
     fun receivePacket(packet: JSONObject) {
         try {
@@ -113,8 +166,8 @@ class MeshRouter(
             )
             updateRoute(learnedRoute)
 
-            // 3. Alterar tratamento de mensagens
-            val isForMe = (receiverId == myNodeId)
+            // 3. Alterar tratamento de mensagens (aceita receiverId == myNodeId ou se direcionado via p2p no link direto)
+            val isForMe = (receiverId == myNodeId || (receiverId.startsWith("p2p-") && (forwardedBy.isEmpty() || forwardedBy == myNodeId)))
 
             if (isForMe || isGroup) {
                 Log.d(TAG, "LOG DE ROTEAMENTO: Destino é local (ou grupo). Processando mensagem localmente.")

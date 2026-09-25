@@ -431,12 +431,13 @@ class ZungaMeshEngine(
                     port = DEFAULT_PORT
                 )
 
-                // Update peer list
+                // Update peer list: remove temporary p2p/MAC entries and consolidate into real UUID peer
                 val updatedList = _realPeers.value.toMutableList().apply {
-                    removeAll { it.id == peerId }
+                    removeAll { it.id == peerId || it.id.startsWith("p2p-") || (it.ipAddress != null && it.ipAddress == socket.inetAddress.hostAddress) }
                     add(updatedPeer)
                 }
                 _realPeers.value = updatedList
+                database.peerDao().insertPeer(updatedPeer)
 
                 // Update direct route in routing table
                 meshRouter.updateRoute(
@@ -623,12 +624,13 @@ class ZungaMeshEngine(
                                 port = port
                             )
 
-                            // Add peer
+                            // Add peer: consolidate temporary p2p/MAC entries into real UUID peer
                             val updatedList = _realPeers.value.toMutableList().apply {
-                                removeAll { it.id == peerId }
+                                removeAll { it.id == peerId || it.id.startsWith("p2p-") || (it.ipAddress != null && it.ipAddress == ip) }
                                 add(updatedPeer)
                             }
                             _realPeers.value = updatedList
+                            database.peerDao().insertPeer(updatedPeer)
 
                             // Update direct route in routing table
                             meshRouter.updateRoute(
@@ -755,8 +757,8 @@ class ZungaMeshEngine(
                     }
                 }
 
-                // Pass the packet to the meshRouter to be routed multi-hop!
-                meshRouter.receivePacket(packet)
+                // Pass the packet to the meshRouter to be transmitted out over the network!
+                meshRouter.sendPacket(packet)
             } catch (e: Exception) {
                 Log.e(TAG, "Erro ao preparar pacote para envio", e)
             }
