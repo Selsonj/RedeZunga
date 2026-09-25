@@ -92,19 +92,51 @@ class ZungaMeshEngine(
             myNodeName = myNodeName,
             onPeersDiscovered = { p2pPeers ->
                 val updatedList = _realPeers.value.toMutableList().apply {
-                    removeAll { it.id.startsWith("p2p-") }
+                    removeAll { it.connectionType == "WIFI_DIRECT" }
                     addAll(p2pPeers)
                 }
                 _realPeers.value = updatedList
             },
-            onConnectionEstablished = { groupOwnerIp, isGroupOwner ->
+            onConnectionEstablished = { groupOwnerIp, isGroupOwner, peerNodeId ->
+                Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Connection established")
+                Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Peer IP = $groupOwnerIp")
+                Log.d(TAG, "[ZUNGA][WIFI_DIRECT] WIFI_DIRECT_IS_GROUP_OWNER: $isGroupOwner")
+
+                if (peerNodeId != null) {
+                    scope.launch(Dispatchers.IO) {
+                        val existingPeer = database.peerDao().getPeerById(peerNodeId)
+                            ?: _realPeers.value.find { it.id == peerNodeId }
+
+                        val updatedPeer = PeerEntity(
+                            id = peerNodeId,
+                            name = existingPeer?.name ?: "Zunga P2P Peer",
+                            deviceModel = existingPeer?.deviceModel ?: "Wi-Fi Direct",
+                            location = existingPeer?.location ?: "Conexão P2P Direta",
+                            isDirectNeighbor = true,
+                            connectionType = "WIFI_DIRECT",
+                            ipAddress = groupOwnerIp,
+                            port = DEFAULT_PORT,
+                            lastSeen = System.currentTimeMillis()
+                        )
+
+                        val updatedList = _realPeers.value.toMutableList().apply {
+                            removeAll { it.id == peerNodeId || it.connectionType == "WIFI_DIRECT" }
+                            add(updatedPeer)
+                        }
+                        _realPeers.value = updatedList
+
+                        database.peerDao().insertPeer(updatedPeer)
+                        Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Peer updated")
+                    }
+                }
+
                 if (!isGroupOwner) {
                     connectToNeighbor(groupOwnerIp, DEFAULT_PORT, "WifiP2p GO")
                 }
             },
             onConnectionLost = {
                 val updatedList = _realPeers.value.map {
-                    if (it.id.startsWith("p2p-") || it.connectionType == "WIFI_DIRECT") {
+                    if (it.connectionType == "WIFI_DIRECT") {
                         it.copy(isDirectNeighbor = false)
                     } else {
                         it
@@ -442,6 +474,7 @@ class ZungaMeshEngine(
     }
 
     private fun processLocalPacket(packet: JSONObject) {
+        Log.d(TAG, "[ZUNGA][TCP] Message received")
         try {
             when (packet.getString("type")) {
                 "CHAT" -> {
@@ -530,13 +563,14 @@ class ZungaMeshEngine(
             val peer = _realPeers.value.find { it.id == nextHopId }
             if (peer != null && peer.isDirectNeighbor && peer.ipAddress != null) {
                 try {
+                    Log.d(TAG, "[ZUNGA][TCP] Connecting to ${peer.ipAddress}:${peer.port ?: DEFAULT_PORT}")
                     val socket = Socket(peer.ipAddress, peer.port ?: DEFAULT_PORT)
                     val writer = PrintWriter(socket.outputStream, true)
                     writer.println(packet.toString())
                     socket.close()
-                    Log.d(TAG, "[Network] Pacote enviado para o vizinho direto $nextHopId com sucesso.")
+                    Log.d(TAG, "[ZUNGA][TCP] Message sent")
                 } catch (e: Exception) {
-                    Log.e(TAG, "[Network] Falha ao enviar pacote via socket para $nextHopId", e)
+                    Log.e(TAG, "[ZUNGA][TCP] Falha ao enviar pacote via socket para $nextHopId", e)
                 }
             } else {
                 Log.e(TAG, "[Network] Próximo salto $nextHopId não é um vizinho direto ativo ou IP está nulo.")

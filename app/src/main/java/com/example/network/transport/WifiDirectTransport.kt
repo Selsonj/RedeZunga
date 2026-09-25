@@ -23,7 +23,7 @@ class WifiDirectTransport(
     private val myNodeId: String,
     private val myNodeName: String,
     private val onPeersDiscovered: (List<PeerEntity>) -> Unit,
-    private val onConnectionEstablished: (groupOwnerIp: String, isGroupOwner: Boolean) -> Unit,
+    private val onConnectionEstablished: (groupOwnerIp: String, isGroupOwner: Boolean, peerNodeId: String?) -> Unit,
     private val onConnectionLost: () -> Unit,
     private val onStateChanged: (String) -> Unit
 ) {
@@ -69,8 +69,22 @@ class WifiDirectTransport(
                     Log.d(TAG, "[WIFI_DIRECT] Estado Wi-Fi Direct: $stateText")
                 }
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
-                    // Log informational peers count if needed
                     Log.d(TAG, "[WIFI_DIRECT] WIFI_P2P_PEERS_CHANGED_ACTION recebido")
+                    val ch = wifiP2pChannel ?: return
+                    try {
+                        wifiP2pManager?.requestPeers(ch) { peerList ->
+                            Log.d(TAG, "[WIFI_DIRECT] Peers físicos encontrados: ${peerList.deviceList.size}")
+                            for (dev in peerList.deviceList) {
+                                Log.d(TAG, "[WIFI_DIRECT] Dispositivo P2P próximo: ${dev.deviceName} (${dev.deviceAddress}) [status=${dev.status}]")
+                                if (currentState == WifiDirectState.DISCOVERING || currentState == WifiDirectState.DISCONNECTED) {
+                                    val peerId = "p2p-${dev.deviceAddress.replace(":", "").lowercase()}"
+                                    onZungaPeerDiscovered(dev, peerId, dev.deviceName.ifBlank { "Zunga Node" })
+                                }
+                            }
+                        }
+                    } catch (e: SecurityException) {
+                        Log.e(TAG, "Permissão ausente em requestPeers", e)
+                    }
                 }
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
                     @Suppress("DEPRECATION")
@@ -258,7 +272,6 @@ class WifiDirectTransport(
      * Inicia a descoberta de serviços Wi-Fi P2P DNS-SD
      */
     fun startDiscovery() {
-        val channel = wifiP2pChannel ?: return
         val manager = wifiP2pManager ?: return
 
         if (currentState == WifiDirectState.CONNECTED || currentState == WifiDirectState.CONNECTING) {
@@ -266,9 +279,32 @@ class WifiDirectTransport(
             return
         }
 
+        // Re-inicializar o canal se estiver nulo ou preso
+        if (wifiP2pChannel == null) {
+            wifiP2pChannel = manager.initialize(context, context.mainLooper, null)
+        }
+        val channel = wifiP2pChannel ?: return
+
         transitionTo(WifiDirectState.DISCOVERING)
         setupDnsSdListeners()
 
+        // 1. Iniciar a varredura P2P de baixo nível para despertar o rádio Wi-Fi Direct
+        try {
+            manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    Log.d(TAG, "[WIFI_DIRECT] discoverPeers iniciado com sucesso")
+                }
+                override fun onFailure(reason: Int) {
+                    Log.w(TAG, "[WIFI_DIRECT] discoverPeers falhou com código: $reason")
+                }
+            })
+        } catch (e: SecurityException) {
+            Log.e(TAG, "[WIFI_DIRECT] Permissão ausente para discoverPeers", e)
+        } catch (e: Exception) {
+            Log.e(TAG, "[WIFI_DIRECT] Erro ao invocar discoverPeers", e)
+        }
+
+        // 2. Iniciar a descoberta de serviços DNS-SD P2P da Rede Zunga
         val serviceRequest = WifiP2pDnsSdServiceRequest.newInstance()
 
         try {
@@ -323,12 +359,20 @@ class WifiDirectTransport(
     }
 
     /**
-     * 4. Retry com backoff exponencial quando a descoberta falhar
+     * Retry com backoff exponencial quando a descoberta falhar
      */
     private fun handleDiscoveryFailure(reason: Int) {
-        Log.e(TAG, "[WIFI_DIRECT] discoverServices falhou com código: $reason (BUSY=2). Aguardando ${discoveryBackoffMs}ms para retry...")
+        Log.e(TAG, "[WIFI_DIRECT] discoverServices falhou com código: $reason (BUSY=2). Re-inicializando canal P2P...")
         transitionTo(WifiDirectState.DISCONNECTED)
         retryJob?.cancel()
+
+        // Reinicializar o canal Wi-Fi P2P se falhar com erro de sistema/ocupado
+        try {
+            wifiP2pChannel = wifiP2pManager?.initialize(context, context.mainLooper, null)
+        } catch (e: Exception) {
+            Log.e(TAG, "[WIFI_DIRECT] Falha ao re-inicializar canal Wi-Fi P2P", e)
+        }
+
         retryJob = scope.launch {
             delay(discoveryBackoffMs)
             discoveryBackoffMs = (discoveryBackoffMs * 2).coerceAtMost(30000L)
@@ -354,6 +398,8 @@ class WifiDirectTransport(
         }
     }
 
+    private var lastConnectedPeerNodeId: String? = null
+
     /**
      * Processa a identificação de um dispositivo autenticado como nó da Rede Zunga
      */
@@ -370,10 +416,12 @@ class WifiDirectTransport(
             timestamp = System.currentTimeMillis()
         )
 
+        Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Peer discovered")
+
         // Atualizar lista para UI
         val peerEntities = discoveredZungaPeers.values.map { p ->
             PeerEntity(
-                id = "p2p-${p.peerNodeId}",
+                id = p.peerNodeId,
                 name = p.peerNodeName,
                 deviceModel = "Wi-Fi Direct [${p.device.deviceAddress}]",
                 location = "Zunga P2P",
@@ -391,8 +439,8 @@ class WifiDirectTransport(
         if (currentState == WifiDirectState.DISCOVERING || currentState == WifiDirectState.DISCONNECTED) {
             val comparison = myNodeId.compareTo(peerNodeId)
             if (comparison < 0) {
-                Log.d(TAG, "[WIFI_DIRECT] Tie-breaker: Meu nodeId ($myNodeId) < peerNodeId ($peerNodeId). Eu sou o iniciador!")
-                connectToPeer(device, peerName)
+                Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Connecting")
+                connectToPeer(device, peerNodeId, peerName)
             } else {
                 Log.d(TAG, "[WIFI_DIRECT] Tie-breaker: Meu nodeId ($myNodeId) >= peerNodeId ($peerNodeId). Aguardando que o outro nó inicie a conexão.")
             }
@@ -402,12 +450,13 @@ class WifiDirectTransport(
     /**
      * Liga-se ao dispositivo com timeout de 30s e backoff exponencial
      */
-    private fun connectToPeer(device: WifiP2pDevice, peerName: String) {
+    private fun connectToPeer(device: WifiP2pDevice, peerNodeId: String, peerName: String) {
+        lastConnectedPeerNodeId = peerNodeId
         val channel = wifiP2pChannel ?: return
         val manager = wifiP2pManager ?: return
 
         transitionTo(WifiDirectState.CONNECTING)
-        Log.d(TAG, "[WIFI_DIRECT] Tentando conectar: $peerName (${device.deviceAddress})")
+        Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Connecting")
 
         // 4. Timeout de 30s no estado CONNECTING
         connectingTimeoutJob?.cancel()
@@ -487,18 +536,26 @@ class WifiDirectTransport(
 
     private fun requestConnectionInfo() {
         val channel = wifiP2pChannel ?: return
+        val manager = wifiP2pManager ?: return
         try {
-            wifiP2pManager?.requestConnectionInfo(channel) { info ->
+            manager.requestConnectionInfo(channel) { info ->
                 if (info != null && info.groupFormed) {
-                    Log.d(TAG, "[WIFI_DIRECT] Conectado: Grupo criado. Owner=${info.isGroupOwner}")
+                    Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Connection established")
+                    Log.d(TAG, "[ZUNGA][WIFI_DIRECT] WIFI_DIRECT_IS_GROUP_OWNER: ${info.isGroupOwner}")
                     transitionTo(WifiDirectState.CONNECTED)
                     val groupOwnerAddress = info.groupOwnerAddress
                     if (groupOwnerAddress != null) {
                         val ipAddress = groupOwnerAddress.hostAddress
                         if (ipAddress != null) {
-                            Log.d(TAG, "[WIFI_DIRECT] IP do grupo: $ipAddress")
-                            Log.d(TAG, "[WIFI_DIRECT] Socket iniciado: canal de transporte P2P pronto!")
-                            onConnectionEstablished(ipAddress, info.isGroupOwner)
+                            Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Peer IP = $ipAddress")
+                            manager.requestPeers(channel) { peerList ->
+                                val connectedDevice = peerList.deviceList.find { it.status == WifiP2pDevice.CONNECTED }
+                                val peerNodeId = connectedDevice?.let { discoveredZungaPeers[it.deviceAddress]?.peerNodeId }
+                                    ?: lastConnectedPeerNodeId
+                                    ?: discoveredZungaPeers.values.firstOrNull()?.peerNodeId
+
+                                onConnectionEstablished(ipAddress, info.isGroupOwner, peerNodeId)
+                            }
                         }
                     }
                 }
