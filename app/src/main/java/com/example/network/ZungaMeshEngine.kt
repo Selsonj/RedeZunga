@@ -561,7 +561,11 @@ class ZungaMeshEngine(
 
     private fun transmitRawPacket(packet: JSONObject, nextHopId: String) {
         scope.launch(Dispatchers.IO) {
-            val peer = _realPeers.value.find { it.id == nextHopId }
+            var peer = _realPeers.value.find { it.id == nextHopId }
+            if (peer == null || peer.ipAddress == null) {
+                // Fallback para encontrar vizinho P2P direto ativo com IP resolvido
+                peer = _realPeers.value.find { it.isDirectNeighbor && it.ipAddress != null && it.connectionType == "WIFI_DIRECT" }
+            }
             if (peer != null && peer.isDirectNeighbor && peer.ipAddress != null) {
                 try {
                     Log.d(TAG, "[ZUNGA][TCP] Connecting to ${peer.ipAddress}:${peer.port ?: DEFAULT_PORT}")
@@ -569,7 +573,7 @@ class ZungaMeshEngine(
                     val writer = PrintWriter(socket.outputStream, true)
                     writer.println(packet.toString())
                     socket.close()
-                    Log.d(TAG, "[ZUNGA][TCP] Message sent")
+                    Log.d(TAG, "[ZUNGA][TCP] Message sent para ${peer.name} (${peer.ipAddress})")
                 } catch (e: Exception) {
                     Log.e(TAG, "[ZUNGA][TCP] Falha ao enviar pacote via socket para $nextHopId", e)
                 }

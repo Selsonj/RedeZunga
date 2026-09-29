@@ -89,7 +89,7 @@ class MeshRouter(
 
             // Tenta encontrar um vizinho direto ativo
             val directNeighbor = getDirectNeighbors().find { 
-                (it.id == receiverId || (receiverId.startsWith("p2p-") && it.connectionType == "WIFI_DIRECT")) && it.isDirectNeighbor && it.ipAddress != null 
+                (it.id == receiverId || (receiverId.startsWith("p2p-") && it.connectionType == "WIFI_DIRECT") || (it.connectionType == "WIFI_DIRECT" && it.isDirectNeighbor && it.ipAddress != null)) && it.isDirectNeighbor && it.ipAddress != null 
             }
 
             if (directNeighbor != null) {
