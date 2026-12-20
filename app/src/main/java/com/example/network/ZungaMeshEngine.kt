@@ -7,6 +7,7 @@ import android.os.Build
 import android.util.Log
 import com.example.data.database.MessageEntity
 import com.example.data.database.PeerEntity
+import com.example.network.transport.BluetoothMeshTransport
 import com.example.security.ZungaCryptography
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,69 +84,21 @@ class ZungaMeshEngine(
     private var advertiseCallback: android.bluetooth.le.AdvertiseCallback? = null
     private var scanCallback: android.bluetooth.le.ScanCallback? = null
 
-    // Wi-Fi Direct Transport Layer
-    private val wifiDirectTransport by lazy {
-        com.example.network.transport.WifiDirectTransport(
+    // Dedicated Experimental Bluetooth Mesh Transport
+    val bluetoothMeshTransport by lazy {
+        BluetoothMeshTransport(
             context = context,
             scope = scope,
             myNodeId = myNodeId,
             myNodeName = myNodeName,
-            onPeersDiscovered = { p2pPeers ->
-                val updatedList = _realPeers.value.toMutableList().apply {
-                    removeAll { it.connectionType == "WIFI_DIRECT" }
-                    addAll(p2pPeers)
-                }
-                _realPeers.value = updatedList
+            onPeersDiscovered = { btPeers ->
+                _realPeers.value = btPeers
             },
-            onConnectionEstablished = { groupOwnerIp, isGroupOwner, peerNodeId ->
-                Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Connection established")
-                Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Peer IP = $groupOwnerIp")
-                Log.d(TAG, "[ZUNGA][WIFI_DIRECT] WIFI_DIRECT_IS_GROUP_OWNER: $isGroupOwner")
-
-                if (peerNodeId != null) {
-                    scope.launch(Dispatchers.IO) {
-                        val existingPeer = database.peerDao().getPeerById(peerNodeId)
-                            ?: _realPeers.value.find { it.id == peerNodeId }
-
-                        val updatedPeer = PeerEntity(
-                            id = peerNodeId,
-                            name = existingPeer?.name ?: "Zunga P2P Peer",
-                            deviceModel = existingPeer?.deviceModel ?: "Wi-Fi Direct",
-                            location = existingPeer?.location ?: "Conexão P2P Direta",
-                            isDirectNeighbor = true,
-                            connectionType = "WIFI_DIRECT",
-                            ipAddress = groupOwnerIp,
-                            port = DEFAULT_PORT,
-                            lastSeen = System.currentTimeMillis()
-                        )
-
-                        val updatedList = _realPeers.value.toMutableList().apply {
-                            removeAll { it.id == peerNodeId || it.connectionType == "WIFI_DIRECT" }
-                            add(updatedPeer)
-                        }
-                        _realPeers.value = updatedList
-
-                        database.peerDao().insertPeer(updatedPeer)
-                        Log.d(TAG, "[ZUNGA][WIFI_DIRECT] Peer updated")
-                    }
-                }
-
-                if (!isGroupOwner) {
-                    connectToNeighbor(groupOwnerIp, DEFAULT_PORT, "WifiP2p GO")
-                }
-            },
-            onConnectionLost = {
-                val updatedList = _realPeers.value.map {
-                    if (it.connectionType == "WIFI_DIRECT") {
-                        it.copy(isDirectNeighbor = false)
-                    } else {
-                        it
-                    }
-                }
-                _realPeers.value = updatedList
+            onPacketReceived = { packet ->
+                processLocalPacket(packet)
             },
             onStateChanged = { stateName ->
-                Log.d(TAG, "[WIFI_DIRECT] Estado alterado: $stateName")
+                Log.d(TAG, "[BluetoothMesh] State changed: $stateName")
             }
         )
     }
@@ -173,14 +126,17 @@ class ZungaMeshEngine(
     }
 
     /**
-     * Start rede zunga services: server socket, mDNS discovery, Wi-Fi Direct and BLE
+     * Start rede zunga services: Bluetooth Mesh ONLY for experiment/bluetooth-mesh
      */
     fun startServices() {
         _networkingActive.value = true
-        startTcpServer()
-        startNsd()
-        startWifiDirect()
-        startBle()
+        // Disabled for Bluetooth Mesh experiment:
+        // startTcpServer()
+        // startNsd()
+        // startWifiDirect()
+        // startBle()
+        
+        bluetoothMeshTransport.start()
     }
 
     fun startTcpServer() {
@@ -224,11 +180,7 @@ class ZungaMeshEngine(
     }
 
     fun startWifiDirect() {
-        try {
-            wifiDirectTransport.start()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error starting Wi-Fi Direct transport", e)
-        }
+        // Disabled for experiment/bluetooth-mesh branch
     }
 
     fun startBle() {
@@ -243,7 +195,7 @@ class ZungaMeshEngine(
     }
 
     /**
-     * Terminate sockets and mDNS listeners
+     * Terminate Bluetooth Mesh transport
      */
     fun stopServices() {
         if (!_networkingActive.value) return
@@ -251,39 +203,9 @@ class ZungaMeshEngine(
 
         scope.launch(Dispatchers.IO) {
             try {
-                serverSocket?.close()
-                serverSocket = null
-                
-                registrationListener?.let { nsdManager?.unregisterService(it) }
-                discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
-
-                // Release WiFi MulticastLock
-                try {
-                    multicastLock?.let {
-                        if (it.isHeld) {
-                            it.release()
-                        }
-                    }
-                    multicastLock = null
-                    Log.d(TAG, "Released WiFi MulticastLock")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error releasing MulticastLock", e)
-                }
-
-                // Stop BLE Advertising & Scanning
-                try {
-                    advertiseCallback?.let { bluetoothAdapter?.bluetoothLeAdvertiser?.stopAdvertising(it) }
-                    scanCallback?.let { bluetoothAdapter?.bluetoothLeScanner?.stopScan(it) }
-                } catch (e: SecurityException) {
-                    Log.e(TAG, "BLE Permission missing on stop", e)
-                }
-                advertiseCallback = null
-                scanCallback = null
-
-                // Stop Wi-Fi Direct (P2P) transport
-                wifiDirectTransport.stop()
+                bluetoothMeshTransport.stop()
             } catch (e: Exception) {
-                Log.e(TAG, "Error stopping services", e)
+                Log.e(TAG, "[BluetoothMesh] Error stopping services", e)
             }
         }
     }
@@ -714,57 +636,10 @@ class ZungaMeshEngine(
 
         scope.launch(Dispatchers.IO) {
             try {
-                val packet = JSONObject().apply {
-                    put("type", "CHAT")
-                    put("msgId", uniqueMsgId)
-                    put("senderId", myNodeId)
-                    put("senderName", myNodeName)
-                    put("receiverId", if (isGroupChat) groupId!! else recipientId)
-                    put("isGroup", isGroupChat)
-                    put("groupId", groupId2String(groupId))
-                    put("messageType", "TEXT")
-                    put("timestamp", System.currentTimeMillis())
-                    put("ttl", 5)
-                    put("hopCount", 1)
-                    put("routePath", myNodeId.take(4))
-                    put("senderPublicKey", myPublicKeyString)
-                    put("visitedNodes", JSONArray().put(myNodeId))
-                    put("forwardedBy", myNodeId)
-
-                    // Encryption and security
-                    val recipientPubKeyStr = if (isGroupChat) null else peerPublicKeys[recipientId]
-                    if (recipientPubKeyStr != null) {
-                        try {
-                            val aesKey = ZungaCryptography.generateAESKey()
-                            val (cipherText, ivBase64) = ZungaCryptography.encryptAESWithIv(messageContent, aesKey)
-                            val recipientPubKey = ZungaCryptography.stringToPublicKey(recipientPubKeyStr)
-                            val encryptedAESKey = ZungaCryptography.encryptKeyRSA(aesKey, recipientPubKey)
-                            val signature = ZungaCryptography.sign(cipherText, keyPair.private)
-
-                            put("content", cipherText)
-                            put("isEncrypted", true)
-                            put("encryptedAESKey", encryptedAESKey)
-                            put("iv", ivBase64)
-                            put("signature", signature)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Falha ao criptografar mensagem direta para $recipientId", e)
-                            put("content", messageContent)
-                            put("isEncrypted", false)
-                            val signature = ZungaCryptography.sign(messageContent, keyPair.private)
-                            put("signature", signature)
-                        }
-                    } else {
-                        put("content", messageContent)
-                        put("isEncrypted", false)
-                        val signature = ZungaCryptography.sign(messageContent, keyPair.private)
-                        put("signature", signature)
-                    }
-                }
-
-                // Pass the packet to the meshRouter to be transmitted out over the network!
-                meshRouter.sendPacket(packet)
+                // Transmit out over dedicated Bluetooth Mesh transport
+                bluetoothMeshTransport.sendLocalPacket(messageContent, recipientId)
             } catch (e: Exception) {
-                Log.e(TAG, "Erro ao preparar pacote para envio", e)
+                Log.e(TAG, "[BluetoothMesh] Error sending message via Bluetooth Mesh", e)
             }
         }
 

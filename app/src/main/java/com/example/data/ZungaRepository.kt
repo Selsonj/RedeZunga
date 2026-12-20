@@ -24,8 +24,11 @@ class ZungaRepository(
         meshEngine.realPeers,
         peerDao.getAllPeers()
     ) { realList, dbList ->
-        // Merge DB discovered peers with memory real status
-        (realList + dbList).distinctBy { it.id }
+        if (realList.isNotEmpty()) {
+            realList.filter { it.isDirectNeighbor }
+        } else {
+            dbList.filter { it.isDirectNeighbor }
+        }
     }
 
     // Direct conversations list
