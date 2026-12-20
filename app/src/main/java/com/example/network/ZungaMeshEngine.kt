@@ -55,6 +55,10 @@ class ZungaMeshEngine(
     private val _realPeers = MutableStateFlow<List<PeerEntity>>(emptyList())
     val realPeers: StateFlow<List<PeerEntity>> = _realPeers.asStateFlow()
 
+    // Direct Bluetooth links and remote nodes learned through signed presence packets.
+    private val directPeers = ConcurrentHashMap<String, PeerEntity>()
+    private val remotePeers = ConcurrentHashMap<String, PeerEntity>()
+
     private val _networkingActive = MutableStateFlow(false)
     val networkingActive: StateFlow<Boolean> = _networkingActive.asStateFlow()
 
@@ -320,6 +324,7 @@ class ZungaMeshEngine(
             MeshPacketType.PRESENCE -> {
                 // Presence packets distribute public keys across the mesh so
                 // multi-hop senders can encrypt to nodes they are not linked to.
+                handlePresence(packet)
                 forwardPacket(packet, fromPeerId)
             }
             MeshPacketType.ACK -> {
@@ -487,7 +492,9 @@ class ZungaMeshEngine(
             isDirectNeighbor = true,
             connectionType = "BLUETOOTH"
         )
-        _realPeers.value = _realPeers.value.filterNot { it.id == peer.nodeId } + entity
+        directPeers[peer.nodeId] = entity
+        remotePeers.remove(peer.nodeId)
+        refreshPeers()
         scope.launch(Dispatchers.IO) {
             runCatching { database.peerDao().insertPeer(entity) }
             pendingOutgoing.keys.toList().forEach { id ->
@@ -499,7 +506,8 @@ class ZungaMeshEngine(
     }
 
     private fun handlePeerDisconnected(nodeId: String) {
-        _realPeers.value = _realPeers.value.filterNot { it.id == nodeId }
+        directPeers.remove(nodeId)
+        refreshPeers()
         scope.launch(Dispatchers.IO) {
             runCatching {
                 database.peerDao().updateNeighborStatus(nodeId, false, System.currentTimeMillis(), null, null)
@@ -538,6 +546,17 @@ class ZungaMeshEngine(
                 }
                 deduplicator.prune(now)
 
+                var remoteChanged = false
+                val remoteIterator = remotePeers.entries.iterator()
+                while (remoteIterator.hasNext()) {
+                    val entry = remoteIterator.next()
+                    if (now - entry.value.lastSeen > REMOTE_PEER_TTL_MS) {
+                        remoteIterator.remove()
+                        remoteChanged = true
+                    }
+                }
+                if (remoteChanged) refreshPeers()
+
                 if (now - lastPresenceAt >= PRESENCE_INTERVAL_MS) {
                     broadcastPresence()
                 }
@@ -550,13 +569,17 @@ class ZungaMeshEngine(
     private fun broadcastPresence() {
         if (!_networkingActive.value) return
         lastPresenceAt = System.currentTimeMillis()
+        val presencePayload = org.json.JSONObject().apply {
+            put("deviceModel", android.os.Build.MODEL)
+            put("location", identityStore.location)
+        }.toString()
         val unsigned = MeshPacket(
             type = MeshPacketType.PRESENCE,
             sourceId = myNodeId,
             senderName = identityStore.nodeName,
             destinationId = "*",
             payloadType = "PRESENCE",
-            payload = "",
+            payload = presencePayload,
             timestamp = System.currentTimeMillis(),
             ttl = MeshPacket.DEFAULT_TTL,
             hopCount = 0,
@@ -568,6 +591,37 @@ class ZungaMeshEngine(
         val signed = signPacket(unsigned)
         deduplicator.markSeen(signed.id)
         transport.sendToAll(MeshPacketCodec.encode(signed))
+    }
+
+    private fun handlePresence(packet: MeshPacket) {
+        val sourceId = packet.sourceId
+        if (directPeers.containsKey(sourceId)) return
+        // Direct peers are discovered through the handshake. A presence packet
+        // that reached us through at least one relay tells us about a remote node.
+        if (packet.hopCount < 1) return
+        val distance = packet.hopCount + 1
+        val payload = runCatching { org.json.JSONObject(packet.payload) }.getOrNull()
+        val model = payload?.optString("deviceModel")?.takeIf { it.isNotBlank() } ?: "Nó mesh remoto"
+        val location = payload?.optString("location")?.takeIf { it.isNotBlank() } ?: "Rede mesh local"
+        val peer = PeerEntity(
+            id = sourceId,
+            name = packet.senderName.ifBlank { "Nó ${sourceId.take(6)}" },
+            deviceModel = model,
+            location = "A $distance saltos • $location",
+            lastSeen = System.currentTimeMillis(),
+            isDirectNeighbor = false,
+            connectionType = "BLUETOOTH_MESH"
+        )
+        remotePeers[sourceId] = peer
+        refreshPeers()
+    }
+
+    private fun refreshPeers() {
+        val direct = directPeers.values.sortedBy { it.name.lowercase() }
+        val remote = remotePeers.values
+            .filter { !directPeers.containsKey(it.id) }
+            .sortedBy { it.name.lowercase() }
+        _realPeers.value = direct + remote
     }
 
     private fun loadPendingFromDatabase() {
@@ -601,5 +655,6 @@ class ZungaMeshEngine(
         private const val RELAY_RESEND_MS = 10_000L
         private const val RELAY_TTL_MS = 5 * 60 * 1000L
         private const val PRESENCE_INTERVAL_MS = 30_000L
+        private const val REMOTE_PEER_TTL_MS = 120_000L
     }
 }

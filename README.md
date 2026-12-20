@@ -51,6 +51,10 @@ cache de relay temporário.
 - Pacotes `PRESENCE` assinados distribuem chaves públicas pelos vizinhos, para
   que um remetente consiga cifrar para destinos multi-hop que ainda não ligou
   directamente; as mensagens ficam pendentes até a chave do destino chegar.
+- Os pacotes `PRESENCE` também anunciam o modelo e a localização do nó. Nós a
+  2 ou mais saltos aparecem na aba **Vizinhos** como "via repetidor" e podem
+  ser seleccionados para iniciar uma conversa directa cifrada sem contacto
+  directo prévio (a entrada expira após ~2 minutos sem presença).
 - ACK explícito para mensagens diretas; mensagens pendentes são retentadas a
   cada ~10 s enquanto a mesh estiver ativa e o destinatário for conhecido.
 - Notificações: com a app aberta, aparece um banner interno (6 s) e o contador de

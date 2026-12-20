@@ -139,7 +139,7 @@ class ZungaRepository(
                         name = realPeer?.name ?: "Zunga Peer",
                         deviceModel = realPeer?.deviceModel ?: "Ativo",
                         location = realPeer?.location ?: "Próximo",
-                        isDirectNeighbor = realPeer != null
+                        isDirectNeighbor = realPeer?.isDirectNeighbor == true
                     )
                 )
             }

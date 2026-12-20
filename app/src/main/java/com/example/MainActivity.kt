@@ -1184,10 +1184,19 @@ fun PeersTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
                 color = TextLight
             )
             val directCount = peers.count { it.isDirectNeighbor }
+            val remoteCount = peers.count { !it.isDirectNeighbor }
             Text(
-                text = if (directCount == 1) "1 dispositivo próximo" else "$directCount dispositivos próximos",
+                text = when {
+                    directCount > 0 && remoteCount > 0 ->
+                        "$directCount ligado(s) • $remoteCount via repetidor"
+                    directCount > 0 ->
+                        if (directCount == 1) "1 dispositivo ligado" else "$directCount dispositivos ligados"
+                    remoteCount > 0 ->
+                        if (remoteCount == 1) "1 nó alcançável via repetidor" else "$remoteCount nós alcançáveis via repetidor"
+                    else -> "Sem vizinhos"
+                },
                 fontSize = 14.sp,
-                color = EmeraldConnected,
+                color = if (directCount > 0) EmeraldConnected else GoldAccent,
                 modifier = Modifier.padding(top = 2.dp)
             )
         }
@@ -1241,9 +1250,9 @@ fun PeersTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = if (peer.connectionType == "BLUETOOTH") Icons.Filled.Bluetooth else Icons.Filled.Wifi,
+                                    imageVector = if (peer.isDirectNeighbor) Icons.Filled.Bluetooth else Icons.Filled.Hub,
                                     contentDescription = "Tipo link",
-                                    tint = if (peer.isDirectNeighbor) GoldAccent else TextMuted
+                                    tint = if (peer.isDirectNeighbor) GoldAccent else GoldAccent.copy(alpha = 0.8f)
                                 )
                             }
                             
@@ -1269,15 +1278,15 @@ fun PeersTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
                                         modifier = Modifier
                                             .size(6.dp)
                                             .background(
-                                                if (peer.isDirectNeighbor) EmeraldConnected else Color(0xFFC0392B),
+                                                if (peer.isDirectNeighbor) EmeraldConnected else GoldAccent,
                                                 CircleShape
                                             )
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Ligado por Bluetooth",
+                                        text = if (peer.isDirectNeighbor) "Ligado por Bluetooth" else "Via repetidor",
                                         fontSize = 11.sp,
-                                        color = EmeraldConnected,
+                                        color = if (peer.isDirectNeighbor) EmeraldConnected else GoldAccent,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
@@ -1314,7 +1323,7 @@ fun MeshMapTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
             modifier = Modifier.align(Alignment.Start)
         )
         Text(
-            text = "Vizinhos actualmente ligados por Bluetooth neste dispositivo.",
+            text = "Vizinhos directos e nós alcançáveis via repetidor neste dispositivo.",
             fontSize = 12.sp,
             color = TextMuted,
             modifier = Modifier
@@ -1387,7 +1396,7 @@ fun MeshMapTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
             )
             
             Text(
-                text = "Vizinhos ligados: ${peers.size}",
+                text = "Nós visíveis: ${peers.size}",
                 color = TextLight,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -1403,7 +1412,7 @@ fun MeshMapTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
 
         if (peers.isEmpty()) {
             Text(
-                text = "Sem vizinhos ligados. Ativa o Bluetooth e aproxima outro dispositivo com o RedeZunga aberto.",
+                text = "Sem nós visíveis. Ativa o Bluetooth e aproxima outro dispositivo com o RedeZunga aberto.",
                 color = TextMuted,
                 fontSize = 12.sp,
                 textAlign = TextAlign.Center
@@ -1726,8 +1735,8 @@ fun ChatRoomScreen(
                                             "SENT" -> "enviada"
                                             else -> "pendente"
                                         }
-                                    } else if (msg.hopCount > 1) {
-                                        "via repetidor (hops: ${msg.hopCount})"
+                                    } else if (msg.hopCount > 0) {
+                                        "via repetidor (saltos: ${msg.hopCount})"
                                     } else {
                                         "directo"
                                     },
