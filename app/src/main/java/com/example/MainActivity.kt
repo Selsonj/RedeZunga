@@ -47,6 +47,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.database.GroupEntity
 import com.example.data.database.MessageEntity
 import com.example.data.database.PeerEntity
+import com.example.notifications.MessageNotifier
+import com.example.runtime.AppState
 import com.example.ui.ZungaScreen
 import com.example.ui.ZungaViewModel
 import com.example.ui.theme.MyApplicationTheme
@@ -87,7 +89,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requiredPermissions(): Array<String> {
+    private fun requiredBluetoothPermissions(): Array<String> {
         val permissions = mutableListOf<String>()
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
             permissions.add(android.Manifest.permission.BLUETOOTH_SCAN)
@@ -97,12 +99,29 @@ class MainActivity : ComponentActivity() {
             permissions.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
             permissions.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
         }
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
-        }
         return permissions.filter {
             checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
         }.toTypedArray()
+    }
+
+    private fun notificationPermissionMissing(): Boolean =
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun notificationAlreadyAsked(): Boolean =
+        getSharedPreferences("zunga_ui", MODE_PRIVATE).getBoolean("notif_asked", false)
+
+    private fun markNotificationAsked() {
+        getSharedPreferences("zunga_ui", MODE_PRIVATE).edit().putBoolean("notif_asked", true).apply()
+    }
+
+    private fun requiredPermissions(): Array<String> {
+        val permissions = requiredBluetoothPermissions().toMutableList()
+        if (notificationPermissionMissing() && !notificationAlreadyAsked()) {
+            permissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        return permissions.toTypedArray()
     }
 
     private fun bluetoothEnabled(): Boolean {
@@ -128,7 +147,7 @@ class MainActivity : ComponentActivity() {
 
     private fun ensureMeshRunning() {
         if (!hasRequiredBluetoothPermissions()) {
-            val missing = requiredPermissions()
+            val missing = requiredBluetoothPermissions()
             if (missing.isNotEmpty()) requestPermissionLauncher.launch(missing)
             return
         }
@@ -154,17 +173,43 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        AppState.isForeground = true
         if (hasRequiredBluetoothPermissions() && bluetoothEnabled()) {
             ensureMeshRunning()
         }
     }
 
+    override fun onPause() {
+        AppState.isForeground = false
+        super.onPause()
+    }
+
+    private fun handleNotificationIntent(intent: android.content.Intent?) {
+        val chatId = intent?.getStringExtra(MessageNotifier.EXTRA_CHAT_ID) ?: return
+        val chatName = intent.getStringExtra(MessageNotifier.EXTRA_CHAT_NAME) ?: "Conversa"
+        val isGroup = intent.getBooleanExtra(MessageNotifier.EXTRA_IS_GROUP, false)
+        viewModel.navigateTo(ZungaScreen.ChatRoom(chatId, chatName, isGroup))
+        intent.removeExtra(MessageNotifier.EXTRA_CHAT_ID)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleNotificationIntent(intent)
 
         val missing = requiredPermissions()
-        if (missing.isNotEmpty()) {
+        val bluetoothMissing = requiredBluetoothPermissions()
+        if (bluetoothMissing.isNotEmpty()) {
+            if (notificationPermissionMissing()) markNotificationAsked()
             requestPermissionLauncher.launch(missing)
+        } else if (notificationPermissionMissing() && !notificationAlreadyAsked()) {
+            markNotificationAsked()
+            requestPermissionLauncher.launch(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS))
         } else if (bluetoothEnabled()) {
             ensureMeshRunning()
         } else {
@@ -206,6 +251,7 @@ class MainActivity : ComponentActivity() {
                                     is ZungaScreen.ChatRoom -> ChatRoomScreen(viewModel, screen.id, screen.name, screen.isGroup)
                                 }
                             }
+                            InAppNotificationHost(viewModel)
                         }
                     }
                 }
@@ -673,6 +719,8 @@ fun DashboardScreen(viewModel: ZungaViewModel) {
     val listPeers by viewModel.activePeers.collectAsStateWithLifecycle()
     val listGroups by viewModel.groups.collectAsStateWithLifecycle()
     val listChats by viewModel.conversations.collectAsStateWithLifecycle()
+    val unreadCounts by viewModel.unreadCounts.collectAsStateWithLifecycle()
+    val totalUnread = unreadCounts.values.sum()
 
     Scaffold(
         bottomBar = {
@@ -683,7 +731,15 @@ fun DashboardScreen(viewModel: ZungaViewModel) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Filled.Chat, contentDescription = "Chats") },
+                    icon = {
+                        BadgedBox(badge = {
+                            if (totalUnread > 0) {
+                                Badge { Text(totalUnread.toString()) }
+                            }
+                        }) {
+                            Icon(Icons.Filled.Chat, contentDescription = "Chats")
+                        }
+                    },
                     label = { Text("Conversas") },
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = GoldAccent,
@@ -723,7 +779,7 @@ fun DashboardScreen(viewModel: ZungaViewModel) {
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
                     icon = { Icon(Icons.Filled.Settings, contentDescription = "Settings") },
-                    label = { Text("Aplicações") },
+                    label = { Text("Perfil") },
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = GoldAccent,
                         selectedTextColor = GoldAccent,
@@ -759,6 +815,7 @@ fun ChatsTab(
 ) {
     var showCreateGroupDialog by remember { mutableStateOf(false) }
     var groupInputName by remember { mutableStateOf("") }
+    val unreadCounts by viewModel.unreadCounts.collectAsStateWithLifecycle()
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -807,7 +864,7 @@ fun ChatsTab(
 
             // Sub title
             Text(
-                text = "CANAIS DA COMUNIDADE (P2P)",
+                text = "CANAIS PÚBLICOS (MESH)",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 color = TextMuted,
@@ -820,6 +877,7 @@ fun ChatsTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 items(groups) { grp ->
+                    val unread = unreadCounts[grp.id] ?: 0
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -854,6 +912,10 @@ fun ChatsTab(
                                     fontSize = 12.sp,
                                     color = TextMuted
                                 )
+                            }
+                            if (unread > 0) {
+                                Badge { Text(unread.toString()) }
+                                Spacer(modifier = Modifier.width(8.dp))
                             }
                             Icon(Icons.Filled.ChevronRight, contentDescription = "Abrir", tint = TextMuted)
                         }
@@ -904,6 +966,8 @@ fun ChatsTab(
                 ) {
                     items(chats.filter { !it.isGroup }) { chat ->
                         val recipientName = if (chat.senderId == viewModel.myNodeId) chat.receiverId else chat.senderName
+                        val chatKey = if (chat.senderId == viewModel.myNodeId) chat.receiverId else chat.senderId
+                        val unread = unreadCounts[chatKey] ?: 0
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -957,6 +1021,10 @@ fun ChatsTab(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.padding(top = 4.dp)
                                     )
+                                }
+                                if (unread > 0) {
+                                    Badge { Text(unread.toString()) }
+                                    Spacer(modifier = Modifier.width(8.dp))
                                 }
                             }
                         }
@@ -1472,6 +1540,66 @@ fun ProfileTab(viewModel: ZungaViewModel, name: String, location: String) {
         }
 
         Spacer(modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+fun InAppNotificationHost(viewModel: ZungaViewModel) {
+    val alert by viewModel.inAppAlert.collectAsStateWithLifecycle()
+    val current = alert
+
+    LaunchedEffect(current?.alertId) {
+        val shown = current ?: return@LaunchedEffect
+        delay(6000)
+        viewModel.dismissAlert(shown.alertId)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        AnimatedVisibility(visible = current != null, enter = fadeIn(), exit = fadeOut()) {
+            if (current != null) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                        .clickable { viewModel.openAlert(current) },
+                    colors = CardDefaults.cardColors(containerColor = SlateCard),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Filled.Notifications, contentDescription = null, tint = GoldAccent)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (current.isGroup) "Canal público • ${current.senderName}" else current.senderName,
+                                color = TextLight,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = current.content,
+                                color = TextMuted,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Abrir", color = GoldAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
     }
 }
 

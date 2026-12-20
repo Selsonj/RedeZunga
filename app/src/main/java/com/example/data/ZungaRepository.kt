@@ -7,9 +7,14 @@ import com.example.data.database.PeerEntity
 import com.example.data.database.RouteHopEntity
 import com.example.data.database.ZungaDatabase
 import com.example.network.ZungaMeshEngine
+import com.example.notifications.MessageNotifier
+import com.example.runtime.AppState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -32,10 +37,34 @@ class ZungaRepository(
 
     val groupsFlow: Flow<List<GroupEntity>> = groupDao.getAllGroups()
 
+    private val _incomingMessages = MutableSharedFlow<MessageEntity>(extraBufferCapacity = 32)
+    val incomingMessages: SharedFlow<MessageEntity> = _incomingMessages.asSharedFlow()
+
     init {
         meshEngine.setOnMessageReceivedListener { messageEntity ->
             scope.launch {
                 insertMessage(messageEntity)
+                _incomingMessages.emit(messageEntity)
+
+                if (!AppState.isForeground) {
+                    val chatId = if (messageEntity.isGroup) {
+                        messageEntity.groupId ?: messageEntity.receiverId
+                    } else {
+                        messageEntity.senderId
+                    }
+                    val chatName = if (messageEntity.isGroup) {
+                        runCatching { groupDao.getGroupById(chatId)?.name }.getOrNull() ?: "Canal público"
+                    } else {
+                        messageEntity.senderName
+                    }
+                    MessageNotifier.notifyIncoming(
+                        context = context,
+                        message = messageEntity,
+                        chatId = chatId,
+                        chatName = chatName,
+                        isGroup = messageEntity.isGroup
+                    )
+                }
 
                 val existing = peerDao.getPeerById(messageEntity.senderId)
                 if (existing == null) {

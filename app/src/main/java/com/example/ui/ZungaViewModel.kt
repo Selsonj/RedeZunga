@@ -9,6 +9,8 @@ import com.example.data.database.GroupEntity
 import com.example.data.database.MessageEntity
 import com.example.data.database.PeerEntity
 import com.example.network.ZungaMeshEngine
+import com.example.notifications.MessageNotifier
+import com.example.runtime.AppState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,6 +30,15 @@ sealed class ZungaScreen {
     data class ChatRoom(val id: String, val name: String, val isGroup: Boolean) : ZungaScreen()
 }
 
+data class InAppAlert(
+    val alertId: Long,
+    val chatId: String,
+    val chatName: String,
+    val isGroup: Boolean,
+    val senderName: String,
+    val content: String
+)
+
 class ZungaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val runtime = (application as ZungaApplication).runtime
@@ -43,6 +54,12 @@ class ZungaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _activeChatPeerId = MutableStateFlow<String?>(null)
     private val _activeChatIsGroup = MutableStateFlow(false)
+
+    private val _inAppAlert = MutableStateFlow<InAppAlert?>(null)
+    val inAppAlert = _inAppAlert.asStateFlow()
+
+    private val _unreadCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val unreadCounts = _unreadCounts.asStateFlow()
 
     private var repository: ZungaRepository? = null
     var meshEngine: ZungaMeshEngine? = null
@@ -66,6 +83,9 @@ class ZungaViewModel(application: Application) : AndroidViewModel(application) {
                 ZungaScreen.Dashboard
             } else {
                 ZungaScreen.Splash
+            }
+            viewModelScope.launch {
+                runtime.repository.incomingMessages.collect { message -> handleIncomingMessage(message) }
             }
         } catch (e: Throwable) {
             android.util.Log.e("ZungaViewModel", "FATAL EXCEPTION DURING VIEWMODEL INSTANTIATION", e)
@@ -109,9 +129,49 @@ class ZungaViewModel(application: Application) : AndroidViewModel(application) {
         if (screen is ZungaScreen.ChatRoom) {
             _activeChatPeerId.value = screen.id
             _activeChatIsGroup.value = screen.isGroup
+            AppState.activeChatId = screen.id
+            _unreadCounts.value = _unreadCounts.value - screen.id
+            if (_inAppAlert.value?.chatId == screen.id) {
+                _inAppAlert.value = null
+            }
+            MessageNotifier.cancel(getApplication(), screen.id)
         } else {
             _activeChatPeerId.value = null
             _activeChatIsGroup.value = false
+            AppState.activeChatId = null
+        }
+    }
+
+    private suspend fun handleIncomingMessage(message: MessageEntity) {
+        val chatId = if (message.isGroup) message.groupId ?: message.receiverId else message.senderId
+        val current = _currentScreen.value
+        val viewingChat = current is ZungaScreen.ChatRoom && current.id == chatId
+        if (viewingChat) return
+
+        _unreadCounts.value = _unreadCounts.value + (chatId to ((_unreadCounts.value[chatId] ?: 0) + 1))
+        val chatName = if (message.isGroup) {
+            runCatching { runtime.database.groupDao().getGroupById(chatId)?.name }.getOrNull() ?: "Canal público"
+        } else {
+            message.senderName
+        }
+        _inAppAlert.value = InAppAlert(
+            alertId = System.nanoTime(),
+            chatId = chatId,
+            chatName = chatName,
+            isGroup = message.isGroup,
+            senderName = message.senderName,
+            content = message.content
+        )
+    }
+
+    fun openAlert(alert: InAppAlert) {
+        _inAppAlert.value = null
+        navigateTo(ZungaScreen.ChatRoom(alert.chatId, alert.chatName, alert.isGroup))
+    }
+
+    fun dismissAlert(alertId: Long) {
+        if (_inAppAlert.value?.alertId == alertId) {
+            _inAppAlert.value = null
         }
     }
 

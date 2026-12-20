@@ -12,6 +12,8 @@ e **E2EE** nas conversas diretas.
 - Canais de grupo **públicos** (assinados, sem cifra E2E), propagados por flooding.
 - Identidade persistente (node ID, perfil e chaves EC P-256) guardada localmente.
 - Serviço em primeiro plano para manter a mesh ativa com a UI em segundo plano.
+- Notificações locais Android (sem internet/push) quando chega uma mensagem com a
+  app em segundo plano; banner interno e contadores de não lidas com a app aberta.
 - Wi-Fi Direct, chamadas de voz, áudio e ficheiros ficam para versões seguintes.
 
 ## Arquitectura
@@ -51,6 +53,10 @@ cache de relay temporário.
   directamente; as mensagens ficam pendentes até a chave do destino chegar.
 - ACK explícito para mensagens diretas; mensagens pendentes são retentadas a
   cada ~10 s enquanto a mesh estiver ativa e o destinatário for conhecido.
+- Notificações: com a app aberta, aparece um banner interno (6 s) e o contador de
+  não lidas actualiza; a tocar abre a conversa. Em segundo plano, o serviço em
+  primeiro plano emite uma notificação local Android (canal "Mensagens") que
+  também abre a conversa ao tocar. Não há push/FCM nem servidor.
 - Scan BLE com janelas de 10 s ligado / 15 s em pausa para reduzir bateria.
 - O onboarding é guardado: depois de concluído, a app abre directamente no painel.
 
@@ -72,6 +78,8 @@ background.
 - O Android pode suspender ou matar o processo (Doze, poupança de bateria e
   políticas de fabricante); o serviço em primeiro plano reduz mas não elimina
   esse risco.
+- As notificações locais só são emitidas enquanto o processo/serviço está vivo;
+  sem o processo em execução não existe push para acordar a app.
 - O scan BLE usa um duty cycle fixo (10 s/15 s); poupança de bateria mais fina
   conforme utilização ainda pode ser adicionada.
 - Wi-Fi Direct e chamadas de voz estão fora da v1.
