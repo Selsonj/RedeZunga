@@ -1,14 +1,28 @@
 package com.example.network.transport
 
-import android.bluetooth.*
-import android.bluetooth.le.*
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothServerSocket
+import android.bluetooth.BluetoothSocket
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
-import com.example.data.database.PeerEntity
-import kotlinx.coroutines.*
-import org.json.JSONArray
+import com.example.network.MeshTransport
+import com.example.network.TransportPeer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -17,528 +31,516 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * BluetoothMeshTransport
- * Experimental transport layer dedicated EXCLUSIVELY to Bluetooth Mesh multi-hop relay.
- * No Wi-Fi, No Wi-Fi Direct, No IP 192.168.49.x, No Hotspot.
+ * Bluetooth link layer for Rede Zunga v1.
+ *
+ * - BLE advertising/scanning is used only to discover nearby Zunga devices.
+ * - Classic RFCOMM is used for the actual data channel.
+ * - Peers only become visible to the application after a successful handshake.
+ * - A node keeps at most one connection per remote node ID; when two nodes
+ *   connect to each other simultaneously, the connection initiated by the
+ *   lexicographically lower node ID wins.
+ *
+ * The transport is deliberately unaware of encryption, routing or TTL.
  */
 class BluetoothMeshTransport(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val myNodeId: String,
-    private val myNodeName: String,
-    private val onPeersDiscovered: (List<PeerEntity>) -> Unit,
-    private val onPacketReceived: (packet: JSONObject) -> Unit,
+    private val myNodeIdProvider: () -> String,
+    private val myNodeNameProvider: () -> String,
+    private val myPublicKeyProvider: () -> String,
+    private val myLocationProvider: () -> String,
+    private val onPeerConnected: (TransportPeer) -> Unit,
+    private val onPeerDisconnected: (String) -> Unit,
+    private val onPacketReceived: (fromPeerId: String, payload: String) -> Unit,
     private val onStateChanged: (String) -> Unit
-) {
-    private val TAG = "BluetoothMesh"
+) : MeshTransport {
+    private val tag = "BluetoothMesh"
+    private val serviceUuid = UUID.fromString("0000fe9f-0000-1000-8000-00805f9b34fb")
+    private val rfcommUuid = UUID.fromString("a1818100-36ba-48d8-9df2-46823901bc02")
 
-    // Custom UUIDs for Rede Zunga Bluetooth Mesh
-    private val SERVICE_UUID = UUID.fromString("0000fe9f-0000-1000-8000-00805f9b34fb")
-    private val RFCOMM_UUID = UUID.fromString("a1818100-36ba-48d8-9df2-46823901bc02")
-
-    private val bluetoothManager by lazy { context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager }
-    private val bluetoothAdapter by lazy { bluetoothManager?.adapter }
-
-    private var serverSocket: BluetoothServerSocket? = null
-    private var advertiseCallback: AdvertiseCallback? = null
-    private var scanCallback: ScanCallback? = null
-
-    private var isRunning = false
-    private var periodicRetryJob: Job? = null
-
-    // Active connected peer channels
-    data class ConnectedPeerChannel(
+    private data class ConnectedPeerChannel(
         val peerNodeId: String,
         val peerName: String,
         val device: BluetoothDevice,
         val socket: BluetoothSocket,
         val writer: PrintWriter,
-        val reader: BufferedReader
+        val reader: BufferedReader,
+        val isInitiator: Boolean
     )
 
-    private val activeConnections = ConcurrentHashMap<String, ConnectedPeerChannel>()
-    private val discoveredPeerEntities = ConcurrentHashMap<String, PeerEntity>()
-    private val discoveredBluetoothDevices = ConcurrentHashMap<String, BluetoothDevice>()
-
-    // Deduplication of processed mesh packets
-    private val processedPacketIds = ConcurrentHashMap.newKeySet<String>()
-
-    fun start() {
-        if (isRunning) return
-        isRunning = true
-        Log.d(TAG, "[BluetoothMesh] Node started: $myNodeName ($myNodeId)")
-        onStateChanged("BLUETOOTH_MESH_ACTIVE")
-
-        startRfcommServer()
-        startBleAdvertising()
-        startBleScanning()
-        checkBondedDevices()
-        startPeriodicConnectionRetry()
+    private val bluetoothManager: BluetoothManager? by lazy {
+        context.applicationContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     }
 
-    fun stop() {
-        if (!isRunning) return
-        isRunning = false
-        Log.d(TAG, "[BluetoothMesh] Stopping Bluetooth Mesh transport...")
+    private val lock = Any()
+    private val activeConnections = HashMap<String, ConnectedPeerChannel>()
+    private val discoveredDevices = ConcurrentHashMap<String, BluetoothDevice>()
+    private val lastAttemptAt = ConcurrentHashMap<String, Long>()
+    private val connectingAddresses = ConcurrentHashMap.newKeySet<String>()
 
+    @Volatile
+    private var running = false
+    private var serverSocket: BluetoothServerSocket? = null
+    private var advertiseCallback: AdvertiseCallback? = null
+    private var scanCallback: ScanCallback? = null
+    private var periodicRetryJob: Job? = null
+    private var scanJob: Job? = null
+
+    private fun adapter(): BluetoothAdapter? = try {
+        bluetoothManager?.adapter
+    } catch (e: SecurityException) {
+        Log.w(tag, "Sem permissão para obter o adaptador Bluetooth", e)
+        null
+    }
+
+    override fun isRunning(): Boolean = running
+
+    override fun start(): Boolean {
+        if (running) return true
+        val bluetoothAdapter = adapter()
+        if (bluetoothAdapter == null) {
+            onStateChanged("BLUETOOTH_UNAVAILABLE")
+            return false
+        }
+        val enabled = try {
+            bluetoothAdapter.isEnabled
+        } catch (e: SecurityException) {
+            Log.w(tag, "Sem permissão para consultar o estado do Bluetooth", e)
+            false
+        }
+        if (!enabled) {
+            onStateChanged("BLUETOOTH_OFF")
+            return false
+        }
+
+        running = true
+        onStateChanged("STARTING")
+        return try {
+            startRfcommServer(bluetoothAdapter)
+            startBleAdvertising(bluetoothAdapter)
+            startBleScanning(bluetoothAdapter)
+            checkBondedDevices(bluetoothAdapter)
+            startPeriodicRetry()
+            onStateChanged("RUNNING")
+            true
+        } catch (e: SecurityException) {
+            Log.e(tag, "Permissões Bluetooth em falta ao iniciar o transporte", e)
+            stop()
+            onStateChanged("PERMISSION_MISSING")
+            false
+        } catch (e: Exception) {
+            Log.e(tag, "Erro ao iniciar o transporte Bluetooth", e)
+            stop()
+            false
+        }
+    }
+
+    override fun stop() {
+        if (!running) return
+        running = false
         periodicRetryJob?.cancel()
+        periodicRetryJob = null
+        scanJob?.cancel()
+        scanJob = null
 
         try {
             serverSocket?.close()
-            serverSocket = null
-
-            advertiseCallback?.let { bluetoothAdapter?.bluetoothLeAdvertiser?.stopAdvertising(it) }
-            scanCallback?.let { bluetoothAdapter?.bluetoothLeScanner?.stopScan(it) }
-        } catch (e: SecurityException) {
-            Log.e(TAG, "[BluetoothMesh] Security Exception during stop", e)
-        } catch (e: Exception) {
-            Log.e(TAG, "[BluetoothMesh] Error stopping services", e)
+        } catch (_: Exception) {
         }
-
-        activeConnections.values.forEach { peer ->
-            try { peer.socket.close() } catch (_: Exception) {}
-        }
-        activeConnections.clear()
-        discoveredPeerEntities.clear()
-        discoveredBluetoothDevices.clear()
-        onStateChanged("BLUETOOTH_MESH_STOPPED")
-    }
-
-    /**
-     * Check paired Bluetooth devices and attempt connection (only added to UI after Handshake succeeds)
-     */
-    private fun checkBondedDevices() {
-        val adapter = bluetoothAdapter ?: return
-        if (!adapter.isEnabled) return
+        serverSocket = null
 
         try {
-            adapter.bondedDevices?.forEach { device ->
-                val peerNodeId = "bt-${device.address.replace(":", "").lowercase()}"
-                val peerName = try { device.name ?: "Zunga BT Node" } catch (_: SecurityException) { "Zunga BT Node" }
-
-                discoveredBluetoothDevices[peerNodeId] = device
-                Log.d(TAG, "[BluetoothMesh] Checking paired device: $peerName ($peerNodeId)")
-
-                if (!activeConnections.containsKey(peerNodeId)) {
-                    if (myNodeId.compareTo(peerNodeId) < 0) {
-                        connectToPeerDevice(device, peerNodeId, peerName)
-                    }
-                }
+            val bluetoothAdapter = adapter()
+            advertiseCallback?.let { callback ->
+                bluetoothAdapter?.bluetoothLeAdvertiser?.stopAdvertising(callback)
+            }
+            scanCallback?.let { callback ->
+                bluetoothAdapter?.bluetoothLeScanner?.stopScan(callback)
             }
         } catch (e: SecurityException) {
-            Log.e(TAG, "[BluetoothMesh] Permission missing for bondedDevices", e)
+            Log.w(tag, "Sem permissão ao parar anúncio/scan BLE", e)
+        } catch (e: Exception) {
+            Log.w(tag, "Erro ao parar anúncio/scan BLE", e)
+        }
+        advertiseCallback = null
+        scanCallback = null
+
+        val channels: List<ConnectedPeerChannel>
+        val peerIds: List<String>
+        synchronized(lock) {
+            channels = activeConnections.values.toList()
+            peerIds = activeConnections.keys.toList()
+            activeConnections.clear()
+        }
+        channels.forEach { closeSocket(it.socket) }
+        peerIds.forEach { onPeerDisconnected(it) }
+
+        discoveredDevices.clear()
+        connectingAddresses.clear()
+        lastAttemptAt.clear()
+        onStateChanged("STOPPED")
+    }
+
+    override fun sendToAll(payload: String, excludePeerIds: Set<String>): Int {
+        val snapshot = synchronized(lock) { activeConnections.values.toList() }
+        var sent = 0
+        snapshot.forEach { channel ->
+            if (channel.peerNodeId in excludePeerIds) return@forEach
+            try {
+                channel.writer.println(payload)
+                if (channel.writer.checkError()) {
+                    closeSocket(channel.socket)
+                } else {
+                    sent++
+                }
+            } catch (e: Exception) {
+                Log.w(tag, "Falha ao enviar para ${channel.peerName}; a fechar canal", e)
+                closeSocket(channel.socket)
+            }
+        }
+        return sent
+    }
+
+    override fun disconnect(nodeId: String) {
+        val channel = synchronized(lock) { activeConnections.remove(nodeId) }
+        if (channel != null) {
+            closeSocket(channel.socket)
+            onPeerDisconnected(nodeId)
         }
     }
 
-    /**
-     * 1. Start RFCOMM Bluetooth Server Socket listening for incoming connections
-     */
-    private fun startRfcommServer() {
+    private fun startRfcommServer(bluetoothAdapter: BluetoothAdapter) {
         scope.launch(Dispatchers.IO) {
-            val adapter = bluetoothAdapter ?: return@launch
-            if (!adapter.isEnabled) return@launch
-
             try {
-                serverSocket = adapter.listenUsingInsecureRfcommWithServiceRecord("ZungaMeshBT", RFCOMM_UUID)
-                Log.d(TAG, "[BluetoothMesh] RFCOMM ServerSocket listening on $RFCOMM_UUID")
-
-                while (isActive && isRunning) {
-                    val socket = serverSocket?.accept() ?: break
-                    launch { handleIncomingSocket(socket) }
+                val server = bluetoothAdapter.listenUsingInsecureRfcommWithServiceRecord(
+                    "ZungaMeshBT",
+                    rfcommUuid
+                )
+                serverSocket = server
+                if (!running) {
+                    closeSocket(server)
+                    return@launch
+                }
+                Log.d(tag, "[BluetoothMesh] Servidor RFCOMM à escuta")
+                while (running) {
+                    val socket = try {
+                        server.accept()
+                    } catch (e: Exception) {
+                        if (running) Log.w(tag, "Servidor RFCOMM terminou: ${e.message}")
+                        break
+                    }
+                    scope.launch(Dispatchers.IO) { handleConnectedSocket(socket, isInitiator = false) }
                 }
             } catch (e: SecurityException) {
-                Log.e(TAG, "[BluetoothMesh] Permission missing for RFCOMM server", e)
+                Log.e(tag, "Permissão em falta para o servidor RFCOMM", e)
+                onStateChanged("PERMISSION_MISSING")
             } catch (e: Exception) {
-                if (isRunning) Log.e(TAG, "[BluetoothMesh] Error in RFCOMM ServerSocket loop", e)
+                Log.e(tag, "Erro no servidor RFCOMM", e)
             }
         }
     }
 
-    /**
-     * Handle incoming RFCOMM connection
-     */
-    private suspend fun handleIncomingSocket(socket: BluetoothSocket) = withContext(Dispatchers.IO) {
+    private fun handleConnectedSocket(socket: BluetoothSocket, isInitiator: Boolean) {
+        val remoteAddress = socket.remoteDevice.address
+        var installed: ConnectedPeerChannel? = null
         try {
             val reader = BufferedReader(InputStreamReader(socket.inputStream))
             val writer = PrintWriter(socket.outputStream, true)
 
-            // Step A: Send Handshake
             val handshakeOut = JSONObject().apply {
                 put("type", "HANDSHAKE")
-                put("nodeId", myNodeId)
-                put("name", myNodeName)
+                put("protocol", "zunga-v1")
+                put("nodeId", myNodeIdProvider())
+                put("name", myNodeNameProvider())
                 put("deviceModel", Build.MODEL)
+                put("location", myLocationProvider())
+                put("publicKey", myPublicKeyProvider())
             }
             writer.println(handshakeOut.toString())
 
-            // Step B: Receive Handshake
-            val line = reader.readLine() ?: return@withContext
-            val packet = JSONObject(line)
-
-            if (packet.optString("type") == "HANDSHAKE") {
-                val peerNodeId = packet.getString("nodeId")
-                val peerName = packet.getString("name")
-
-                Log.d(TAG, "[BluetoothMesh] Peer connected: $peerName ($peerNodeId)")
-
-                val channel = ConnectedPeerChannel(
-                    peerNodeId = peerNodeId,
-                    peerName = peerName,
-                    device = socket.remoteDevice,
-                    socket = socket,
-                    writer = writer,
-                    reader = reader
-                )
-                activeConnections[peerNodeId] = channel
-
-                val peerEntity = PeerEntity(
-                    id = peerNodeId,
-                    name = peerName,
-                    deviceModel = packet.optString("deviceModel", "Bluetooth Mesh Node"),
-                    location = "Alcance Bluetooth",
-                    isDirectNeighbor = true,
-                    connectionType = "BLUETOOTH"
-                )
-                discoveredPeerEntities[peerNodeId] = peerEntity
-                onPeersDiscovered(discoveredPeerEntities.values.toList())
-
-                // Listen continuously for incoming packet lines
-                while (isActive && isRunning && socket.isConnected) {
-                    val streamLine = reader.readLine() ?: break
-                    val streamPacket = JSONObject(streamLine)
-                    handleIncomingPacket(streamPacket)
-                }
+            val line = reader.readLine() ?: return
+            val handshakeIn = try {
+                JSONObject(line)
+            } catch (e: Exception) {
+                Log.w(tag, "Handshake inválido recebido; a ignorar ligação", e)
+                return
             }
+            if (handshakeIn.optString("type") != "HANDSHAKE") return
+
+            val remoteNodeId = handshakeIn.optString("nodeId")
+            val remoteName = handshakeIn.optString("name").ifBlank { "Zunga BT Node" }
+            val remotePublicKey = handshakeIn.optString("publicKey")
+            if (remoteNodeId.isBlank() || remotePublicKey.isBlank() || remoteNodeId == myNodeIdProvider()) {
+                Log.w(tag, "Handshake incompleto ou nó próprio; a ignorar ligação")
+                return
+            }
+
+            val channel = ConnectedPeerChannel(
+                peerNodeId = remoteNodeId,
+                peerName = remoteName,
+                device = socket.remoteDevice,
+                socket = socket,
+                writer = writer,
+                reader = reader,
+                isInitiator = isInitiator
+            )
+            if (!installChannel(channel)) {
+                return
+            }
+            installed = channel
+
+            onPeerConnected(
+                TransportPeer(
+                    nodeId = remoteNodeId,
+                    name = remoteName,
+                    deviceModel = handshakeIn.optString("deviceModel", "Bluetooth Mesh Node"),
+                    location = handshakeIn.optString("location", "Alcance Bluetooth"),
+                    publicKey = remotePublicKey
+                )
+            )
+
+            while (running) {
+                val streamLine = try {
+                    reader.readLine()
+                } catch (e: Exception) {
+                    null
+                } ?: break
+                onPacketReceived(remoteNodeId, streamLine)
+            }
+        } catch (e: SecurityException) {
+            Log.w(tag, "Permissão em falta na ligação Bluetooth", e)
         } catch (e: Exception) {
-            Log.w(TAG, "[BluetoothMesh] RFCOMM socket disconnected or error", e)
+            Log.w(tag, "Ligação Bluetooth terminou: ${e.message}")
         } finally {
-            try { socket.close() } catch (_: Exception) {}
+            closeSocket(socket)
+            connectingAddresses.remove(remoteAddress)
+            lastAttemptAt[remoteAddress] = System.currentTimeMillis()
+            installed?.let { removeChannel(it) }
         }
     }
 
     /**
-     * Connect to discovered Bluetooth device using RFCOMM socket with fallbacks
+     * Installs a channel if there is no existing one. If two connections exist
+     * for the same node ID, the connection initiated by the lower node ID wins.
      */
-    private fun connectToPeerDevice(device: BluetoothDevice, peerNodeId: String, peerName: String) {
-        if (activeConnections.containsKey(peerNodeId)) return
+    private fun installChannel(channel: ConnectedPeerChannel): Boolean {
+        var replaced: ConnectedPeerChannel? = null
+        val accepted = synchronized(lock) {
+            val existing = activeConnections[channel.peerNodeId]
+            if (existing == null) {
+                activeConnections[channel.peerNodeId] = channel
+                true
+            } else if (existing.socket !== channel.socket) {
+                val lowerNodeInitiates = myNodeIdProvider().compareTo(channel.peerNodeId) < 0
+                val keepsNew = lowerNodeInitiates == channel.isInitiator
+                if (keepsNew) {
+                    activeConnections[channel.peerNodeId] = channel
+                    replaced = existing
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        replaced?.let {
+            Log.d(tag, "Ligação duplicada para ${it.peerName}; a manter a iniciada pelo nó de ID menor")
+            closeSocket(it.socket)
+        }
+        return accepted
+    }
+
+    private fun removeChannel(channel: ConnectedPeerChannel) {
+        val removed = synchronized(lock) {
+            if (activeConnections[channel.peerNodeId] === channel) {
+                activeConnections.remove(channel.peerNodeId)
+                true
+            } else {
+                false
+            }
+        }
+        if (removed) {
+            onPeerDisconnected(channel.peerNodeId)
+        }
+    }
+
+    private fun connectToDevice(device: BluetoothDevice, address: String) {
+        if (!running) return
+        if (connectingAddresses.contains(address)) return
+        if (hasActiveChannelForAddress(address)) return
+        val now = System.currentTimeMillis()
+        if (now - (lastAttemptAt[address] ?: 0L) < RETRY_COOLDOWN_MS) return
+        connectingAddresses.add(address)
+        lastAttemptAt[address] = now
 
         scope.launch(Dispatchers.IO) {
             var socket: BluetoothSocket? = null
+            var timeoutJob: Job? = null
             try {
-                Log.d(TAG, "[BluetoothMesh] Connecting to peer: $peerName ($peerNodeId)")
-                
+                val bluetoothAdapter = adapter() ?: return@launch
+                val candidate = device.createInsecureRfcommSocketToServiceRecord(rfcommUuid)
+                socket = candidate
                 try {
-                    socket = device.createInsecureRfcommSocketToServiceRecord(RFCOMM_UUID)
-                    socket.connect()
-                } catch (e: Exception) {
-                    Log.w(TAG, "[BluetoothMesh] Insecure RFCOMM failed for $peerName, trying secure RFCOMM: ${e.message}")
-                    try {
-                        socket = device.createRfcommSocketToServiceRecord(RFCOMM_UUID)
-                        socket.connect()
-                    } catch (e2: Exception) {
-                        Log.w(TAG, "[BluetoothMesh] Secure RFCOMM failed, trying reflection fallback: ${e2.message}")
-                        val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                        socket = method.invoke(device, 1) as BluetoothSocket
-                        socket.connect()
-                    }
+                    bluetoothAdapter.cancelDiscovery()
+                } catch (_: Exception) {
                 }
-
-                val writer = PrintWriter(socket.outputStream, true)
-                val reader = BufferedReader(InputStreamReader(socket.inputStream))
-
-                // Exchange handshake
-                val handshakeInLine = reader.readLine() ?: return@launch
-                val handshakeIn = JSONObject(handshakeInLine)
-
-                if (handshakeIn.optString("type") == "HANDSHAKE") {
-                    val remoteNodeId = handshakeIn.getString("nodeId")
-                    val remoteName = handshakeIn.getString("name")
-
-                    // Reply handshake
-                    val handshakeOut = JSONObject().apply {
-                        put("type", "HANDSHAKE")
-                        put("nodeId", myNodeId)
-                        put("name", myNodeName)
-                        put("deviceModel", Build.MODEL)
-                    }
-                    writer.println(handshakeOut.toString())
-
-                    Log.d(TAG, "[BluetoothMesh] Peer connected: $remoteName ($remoteNodeId)")
-
-                    val channel = ConnectedPeerChannel(
-                        peerNodeId = remoteNodeId,
-                        peerName = remoteName,
-                        device = device,
-                        socket = socket,
-                        writer = writer,
-                        reader = reader
-                    )
-                    activeConnections[remoteNodeId] = channel
-                    // Map MAC-based peerNodeId to actual remoteNodeId as well
-                    activeConnections[peerNodeId] = channel
-
-                    val peerEntity = PeerEntity(
-                        id = remoteNodeId,
-                        name = remoteName,
-                        deviceModel = handshakeIn.optString("deviceModel", "Bluetooth Mesh Node"),
-                        location = "Alcance Bluetooth",
-                        isDirectNeighbor = true,
-                        connectionType = "BLUETOOTH"
-                    )
-                    discoveredPeerEntities[remoteNodeId] = peerEntity
-                    discoveredPeerEntities[peerNodeId] = peerEntity
-                    onPeersDiscovered(discoveredPeerEntities.values.toList())
-
-                    // Listen for incoming packets
-                    while (isActive && isRunning && socket.isConnected) {
-                        val streamLine = reader.readLine() ?: break
-                        val streamPacket = JSONObject(streamLine)
-                        handleIncomingPacket(streamPacket)
-                    }
+                timeoutJob = scope.launch {
+                    delay(CONNECT_TIMEOUT_MS)
+                    closeSocket(candidate)
                 }
+                candidate.connect()
+                timeoutJob.cancel()
+                handleConnectedSocket(candidate, isInitiator = true)
             } catch (e: SecurityException) {
-                Log.e(TAG, "[BluetoothMesh] Security exception when connecting to $peerName", e)
+                Log.w(tag, "Permissão em falta ao ligar a $address", e)
             } catch (e: Exception) {
-                Log.w(TAG, "[BluetoothMesh] Failed to connect via RFCOMM to $peerName: ${e.message}")
+                Log.d(tag, "Ligação RFCOMM falhou para $address: ${e.message}")
             } finally {
-                if (!activeConnections.containsKey(peerNodeId)) {
-                    try { socket?.close() } catch (_: Exception) {}
-                }
+                timeoutJob?.cancel()
+                closeSocket(socket)
+                connectingAddresses.remove(address)
             }
         }
     }
 
-    /**
-     * 2. BLE Advertising with Scan Response for 31-byte limit optimization
-     */
-    private fun startBleAdvertising() {
-        val adapter = bluetoothAdapter ?: return
-        if (!adapter.isEnabled) return
-        val advertiser = adapter.bluetoothLeAdvertiser ?: return
+    private fun hasActiveChannelForAddress(address: String): Boolean = synchronized(lock) {
+        activeConnections.values.any { it.device.address == address }
+    }
 
+    private fun startBleAdvertising(bluetoothAdapter: BluetoothAdapter) {
+        val advertiser = bluetoothAdapter.bluetoothLeAdvertiser ?: return
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
             .setConnectable(true)
             .build()
 
-        // Split device name into primary data and Service UUID into Scan Response to stay within 31 bytes
+        // Advertise only the Zunga service UUID in the primary packet; put the
+        // device name in the scan response so the 31-byte advertisement fits.
         val data = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
+            .addServiceUuid(ParcelUuid(serviceUuid))
             .build()
-
         val scanResponse = AdvertiseData.Builder()
-            .addServiceUuid(ParcelUuid(SERVICE_UUID))
+            .setIncludeDeviceName(true)
             .build()
 
         val callback = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-                Log.d(TAG, "[BluetoothMesh] BLE Advertising started successfully")
+                Log.d(tag, "[BluetoothMesh] Anúncio BLE iniciado")
             }
+
             override fun onStartFailure(errorCode: Int) {
-                Log.e(TAG, "[BluetoothMesh] BLE Advertising failed: $errorCode")
+                Log.e(tag, "[BluetoothMesh] Anúncio BLE falhou: $errorCode")
             }
         }
         advertiseCallback = callback
         try {
             advertiser.startAdvertising(settings, data, scanResponse, callback)
         } catch (e: SecurityException) {
-            Log.e(TAG, "[BluetoothMesh] Permission missing for BLE advertise", e)
+            Log.w(tag, "Permissão em falta para anunciar por BLE", e)
         }
     }
 
-    /**
-     * 3. BLE Scanning (Discovers all nearby BLE devices and attempts RFCOMM connection)
-     */
-    private fun startBleScanning() {
-        val adapter = bluetoothAdapter ?: return
-        if (!adapter.isEnabled) return
-        val scanner = adapter.bluetoothLeScanner ?: return
-
+    private fun startBleScanning(bluetoothAdapter: BluetoothAdapter) {
+        val scanner = bluetoothAdapter.bluetoothLeScanner ?: return
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
 
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
+                if (!running) return
                 val device = result.device ?: return
-
-                var devName = ""
-                try {
-                    devName = device.name ?: ""
-                } catch (_: SecurityException) {}
-
-                if (devName.isBlank()) {
+                val record = result.scanRecord
+                val hasServiceUuid = record?.serviceUuids.orEmpty().contains(ParcelUuid(serviceUuid))
+                val deviceName = try {
+                    device.name ?: record?.deviceName ?: ""
+                } catch (e: SecurityException) {
                     try {
-                        devName = result.scanRecord?.deviceName ?: ""
-                    } catch (_: SecurityException) {}
-                }
-
-                val peerName = if (devName.isNotEmpty()) devName else "Zunga BT Node"
-                val peerNodeId = "bt-${device.address.replace(":", "").lowercase()}"
-
-                discoveredBluetoothDevices[peerNodeId] = device
-
-                Log.d(TAG, "[BluetoothMesh] Peer discovered: $peerName ($peerNodeId)")
-
-                val peerEntity = PeerEntity(
-                    id = peerNodeId,
-                    name = peerName,
-                    deviceModel = "BLE Node [${device.address}]",
-                    location = "Alcance Bluetooth",
-                    isDirectNeighbor = true,
-                    connectionType = "BLUETOOTH"
-                )
-                discoveredPeerEntities[peerNodeId] = peerEntity
-                onPeersDiscovered(discoveredPeerEntities.values.toList())
-
-                // Tie-breaker: lexicographical order on node IDs to prevent cross-connect loop
-                if (!activeConnections.containsKey(peerNodeId)) {
-                    if (myNodeId.compareTo(peerNodeId) < 0) {
-                        connectToPeerDevice(device, peerNodeId, peerName)
+                        record?.deviceName ?: ""
+                    } catch (_: SecurityException) {
+                        ""
                     }
                 }
+                val hasZungaName = deviceName.contains("Zunga", ignoreCase = true)
+                if (!hasServiceUuid && !hasZungaName) return
+
+                discoveredDevices[device.address] = device
+                connectToDevice(device, device.address)
             }
 
             override fun onScanFailed(errorCode: Int) {
-                Log.e(TAG, "[BluetoothMesh] BLE Scan failed: $errorCode")
+                Log.e(tag, "[BluetoothMesh] Scan BLE falhou: $errorCode")
             }
         }
         scanCallback = callback
-        try {
-            scanner.startScan(null, settings, callback)
-        } catch (e: SecurityException) {
-            Log.e(TAG, "[BluetoothMesh] Permission missing for BLE scan", e)
-        }
-    }
-
-    /**
-     * Periodic retry for disconnected peers
-     */
-    private fun startPeriodicConnectionRetry() {
-        periodicRetryJob?.cancel()
-        periodicRetryJob = scope.launch {
-            while (isActive && isRunning) {
-                delay(12000L)
-                discoveredBluetoothDevices.forEach { (peerNodeId, device) ->
-                    if (!activeConnections.containsKey(peerNodeId)) {
-                        if (myNodeId.compareTo(peerNodeId) < 0) {
-                            val name = discoveredPeerEntities[peerNodeId]?.name ?: "Zunga BT Node"
-                            connectToPeerDevice(device, peerNodeId, name)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Send packet locally generated by Node A
-     */
-    fun sendLocalPacket(packetContent: String, destinationNodeId: String): JSONObject {
-        val packetId = UUID.randomUUID().toString().take(8)
-        val packet = JSONObject().apply {
-            put("type", "CHAT")
-            put("packetId", packetId)
-            put("sourceNodeId", myNodeId)
-            put("sourceName", myNodeName)
-            put("destinationNodeId", destinationNodeId)
-            put("payload", packetContent)
-            put("ttl", 5)
-            put("hopCount", 1)
-            put("visitedNodes", JSONArray().apply { put(myNodeId) })
-            put("timestamp", System.currentTimeMillis())
-        }
-
-        processedPacketIds.add(packetId)
-
-        Log.d(TAG, "[BluetoothMesh] Sending packet\npacketId=$packetId\nsource=$myNodeId\ndestination=$destinationNodeId\nttl=5\npayload=$packetContent")
-
-        // Transmit out over all active RFCOMM connections
-        broadcastPacket(packet, senderPeerNodeId = myNodeId)
-        return packet
-    }
-
-    /**
-     * Handle incoming packet (Node B or Node C)
-     */
-    private fun handleIncomingPacket(packet: JSONObject) {
-        val packetId = packet.optString("packetId", "")
-        val sourceNodeId = packet.optString("sourceNodeId", "")
-        val destinationNodeId = packet.optString("destinationNodeId", "")
-        val payload = packet.optString("payload", "")
-        val ttl = packet.optInt("ttl", 5)
-        val hopCount = packet.optInt("hopCount", 1)
-
-        if (packetId.isEmpty()) return
-
-        // Deduplication check
-        if (!processedPacketIds.add(packetId)) {
-            Log.d(TAG, "[BluetoothMesh] Duplicate packet $packetId ignored.")
-            return
-        }
-
-        val visitedArray = packet.optJSONArray("visitedNodes") ?: JSONArray()
-
-        val isForMe = (destinationNodeId == myNodeId || destinationNodeId.isEmpty())
-
-        if (isForMe) {
-            Log.d(TAG, "[BluetoothMesh] Packet delivered\npacketId=$packetId\nsource=$sourceNodeId\ndestination=$destinationNodeId\nhops=$hopCount\npayload=$payload")
-            onPacketReceived(packet)
-        } else {
-            // Node B acting as Multi-hop Relay!
-            Log.d(TAG, "[BluetoothMesh] Packet received\npacketId=$packetId\nsource=$sourceNodeId\ndestination=$destinationNodeId\nttl=$ttl")
-
-            val newTtl = ttl - 1
-            if (newTtl <= 0) {
-                Log.d(TAG, "[BluetoothMesh] TTL expired for packet $packetId. Dropping.")
-                return
-            }
-
-            val newHopCount = hopCount + 1
-            packet.put("ttl", newTtl)
-            packet.put("hopCount", newHopCount)
-            visitedArray.put(myNodeId)
-            packet.put("visitedNodes", visitedArray)
-
-            // Relay to connected peers not in visited list
-            activeConnections.values.forEach { peerChannel ->
-                var visited = false
-                for (i in 0 until visitedArray.length()) {
-                    if (visitedArray.getString(i) == peerChannel.peerNodeId) {
-                        visited = true
-                        break
-                    }
-                }
-                if (!visited && peerChannel.peerNodeId != sourceNodeId) {
-                    Log.d(TAG, "[BluetoothMesh] Relaying packet\npacketId=$packetId\nnextHop=${peerChannel.peerName}\nttl=$newTtl")
-                    try {
-                        peerChannel.writer.println(packet.toString())
-                    } catch (e: Exception) {
-                        Log.e(TAG, "[BluetoothMesh] Failed to relay packet $packetId to ${peerChannel.peerName}", e)
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Broadcast packet to connected Bluetooth peers
-     */
-    private fun broadcastPacket(packet: JSONObject, senderPeerNodeId: String) {
-        if (activeConnections.isEmpty()) {
-            Log.w(TAG, "[BluetoothMesh] Cannot broadcast packet: 0 active Bluetooth connections!")
-        }
-
-        activeConnections.values.forEach { peerChannel ->
-            if (peerChannel.peerNodeId != senderPeerNodeId) {
+        scanJob?.cancel()
+        scanJob = scope.launch(Dispatchers.IO) {
+            while (isActive && running) {
                 try {
-                    peerChannel.writer.println(packet.toString())
-                    Log.d(TAG, "[BluetoothMesh] Transmitted packet line to ${peerChannel.peerName} (${peerChannel.peerNodeId})")
+                    scanner.startScan(null, settings, callback)
+                } catch (e: SecurityException) {
+                    Log.w(tag, "Permissão em falta para o scan BLE", e)
+                    return@launch
                 } catch (e: Exception) {
-                    Log.e(TAG, "[BluetoothMesh] Failed to transmit packet to ${peerChannel.peerName}", e)
+                    Log.w(tag, "Erro ao iniciar scan BLE: ${e.message}")
+                }
+                delay(SCAN_WINDOW_MS)
+                try {
+                    scanner.stopScan(callback)
+                } catch (_: Exception) {
+                }
+                delay(SCAN_PAUSE_MS)
+            }
+        }
+    }
+
+    private fun checkBondedDevices(bluetoothAdapter: BluetoothAdapter) {
+        val bonded = try {
+            bluetoothAdapter.bondedDevices.orEmpty()
+        } catch (e: SecurityException) {
+            Log.w(tag, "Sem permissão para listar dispositivos emparelhados", e)
+            emptySet()
+        }
+        bonded.forEach { device ->
+            val name = try {
+                device.name ?: ""
+            } catch (e: SecurityException) {
+                ""
+            }
+            if (name.contains("Zunga", ignoreCase = true)) {
+                discoveredDevices[device.address] = device
+                connectToDevice(device, device.address)
+            }
+        }
+    }
+
+    private fun startPeriodicRetry() {
+        periodicRetryJob?.cancel()
+        periodicRetryJob = scope.launch(Dispatchers.IO) {
+            while (isActive && running) {
+                delay(RETRY_INTERVAL_MS)
+                if (!running) break
+                discoveredDevices.values.forEach { device ->
+                    connectToDevice(device, device.address)
                 }
             }
         }
+    }
+
+    private fun closeSocket(socket: java.io.Closeable?) {
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    companion object {
+        private const val RETRY_COOLDOWN_MS = 10_000L
+        private const val RETRY_INTERVAL_MS = 15_000L
+        private const val CONNECT_TIMEOUT_MS = 12_000L
+        private const val SCAN_WINDOW_MS = 10_000L
+        private const val SCAN_PAUSE_MS = 15_000L
     }
 }

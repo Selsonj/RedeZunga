@@ -1,12 +1,17 @@
 package com.example.data
 
 import android.content.Context
-import java.util.UUID
-import com.example.data.database.*
+import com.example.data.database.GroupEntity
+import com.example.data.database.MessageEntity
+import com.example.data.database.PeerEntity
+import com.example.data.database.RouteHopEntity
+import com.example.data.database.ZungaDatabase
 import com.example.network.ZungaMeshEngine
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 class ZungaRepository(
     private val context: Context,
@@ -19,52 +24,40 @@ class ZungaRepository(
     private val groupDao = database.groupDao()
     private val routeHopDao = database.routeHopDao()
 
-    // Observe active peers, combining real peers and database peers
-    val activePeersFlow: Flow<List<PeerEntity>> = combine(
-        meshEngine.realPeers,
-        peerDao.getAllPeers()
-    ) { realList, dbList ->
-        if (realList.isNotEmpty()) {
-            realList.filter { it.isDirectNeighbor }
-        } else {
-            dbList.filter { it.isDirectNeighbor }
-        }
-    }
+    // Only peers with a live Bluetooth link are shown as active neighbours.
+    val activePeersFlow: StateFlow<List<PeerEntity>> = meshEngine.realPeers
 
-    // Direct conversations list
-    val conversationsFlow: Flow<List<MessageEntity>> = messageDao.getChatConversations(meshEngine.myNodeId)
+    val conversationsFlow: Flow<List<MessageEntity>> =
+        messageDao.getChatConversations(meshEngine.myNodeId)
 
-    // All local groups flow
     val groupsFlow: Flow<List<GroupEntity>> = groupDao.getAllGroups()
 
     init {
-        // Automatically save incoming packets received through NSD/Sockets into Room database
         meshEngine.setOnMessageReceivedListener { messageEntity ->
             scope.launch {
                 insertMessage(messageEntity)
-                
-                // If this peer is not yet registered in our database, register them!
+
                 val existing = peerDao.getPeerById(messageEntity.senderId)
                 if (existing == null) {
-                    val incomingPeer = PeerEntity(
-                        id = messageEntity.senderId,
-                        name = messageEntity.senderName,
-                        deviceModel = "Dispositivo Remoto",
-                        location = "Rede Mesh local",
-                        isDirectNeighbor = true
+                    peerDao.insertPeer(
+                        PeerEntity(
+                            id = messageEntity.senderId,
+                            name = messageEntity.senderName,
+                            deviceModel = "Dispositivo remoto",
+                            location = "Rede mesh local",
+                            isDirectNeighbor = false
+                        )
                     )
-                    peerDao.insertPeer(incomingPeer)
                 }
 
-                // If message had routing hops, save them for diagram mapping
                 if (messageEntity.routePath.isNotEmpty()) {
-                    val hops = messageEntity.routePath.split(",")
-                    for (i in 0 until hops.size - 1) {
+                    val hops = messageEntity.routePath.split(",").filter { it.isNotBlank() }
+                    for (index in 0 until hops.size - 1) {
                         routeHopDao.insertHop(
                             RouteHopEntity(
                                 messageId = messageEntity.id,
-                                fromNode = hops[i],
-                                toNode = hops[i + 1]
+                                fromNode = hops[index],
+                                toNode = hops[index + 1]
                             )
                         )
                     }
@@ -72,88 +65,70 @@ class ZungaRepository(
             }
         }
 
-        // Initialize with default mesh groups (P2P Angola Channels)
-        scope.launch {
-            if (groupDao.getGroupById("grupo-angola-geral") == null) {
-                groupDao.insertGroup(
-                    GroupEntity(
-                        id = "grupo-angola-geral",
-                        name = "Comunidade Geral - Namibe",
-                        creatorId = "sistema-zunga",
-                        membersCount = 37
-                    )
-                )
-            }
-            if (groupDao.getGroupById("grupo-mercado-cazenga") == null) {
-                groupDao.insertGroup(
-                    GroupEntity(
-                        id = "grupo-mercado-cazenga",
-                        name = "Mercado de Trocas Moçâmedes",
-                        creatorId = "sistema-zunga",
-                        membersCount = 14
-                    )
-                )
-            }
+        meshEngine.setOnMessageDeliveredListener { messageId ->
+            scope.launch { messageDao.updateMessageStatus(messageId, "DELIVERED") }
+        }
+
+        meshEngine.setOnMessageStateChangedListener { messageId, status ->
+            scope.launch { messageDao.updateMessageStatus(messageId, status) }
         }
     }
 
-    // Get messages for direct chat
-    fun getChatMessagesFlow(peerId: String): Flow<List<MessageEntity>> {
-        return messageDao.getPrivateChatMessages(peerId, meshEngine.myNodeId)
-    }
+    fun getChatMessagesFlow(peerId: String): Flow<List<MessageEntity>> =
+        messageDao.getPrivateChatMessages(peerId, meshEngine.myNodeId)
 
-    // Get messages for group channel
-    fun getGroupMessagesFlow(groupId: String): Flow<List<MessageEntity>> {
-        return messageDao.getGroupChatMessages(groupId)
-    }
+    fun getGroupMessagesFlow(groupId: String): Flow<List<MessageEntity>> =
+        messageDao.getGroupChatMessages(groupId)
 
-    // Insert Message locally
     suspend fun insertMessage(message: MessageEntity) {
         messageDao.insertMessage(message)
     }
 
-    // Send chat message
-    suspend fun sendChatMessage(content: String, recipientId: String, isGroup: Boolean = false, groupId: String? = null) {
-        // 1. Dispatch packet over physical or simulated mesh routing
-        val message = meshEngine.sendMessage(content, recipientId, isGroup, groupId)
-        
-        // 2. Insert into local SQLite immediately as "SENT" or "DELIVERED"
+    suspend fun sendChatMessage(
+        content: String,
+        recipientId: String,
+        isGroup: Boolean = false,
+        groupId: String? = null
+    ) {
+        val resolvedGroupId = if (isGroup) (groupId ?: recipientId) else null
+        val groupName = resolvedGroupId?.let { groupDao.getGroupById(it)?.name }
+        val message = meshEngine.enqueueMessage(
+            content = content,
+            recipientId = recipientId,
+            isGroupChat = isGroup,
+            groupId = resolvedGroupId,
+            groupName = groupName
+        )
         messageDao.insertMessage(message)
 
-        // 3. Keep peer record up to date in DB if single peer
         if (!isGroup) {
-            val peer = peerDao.getPeerById(recipientId)
-            if (peer == null) {
-                // Insert a placeholder to prevent missing lists
+            if (peerDao.getPeerById(recipientId) == null) {
                 val realPeer = meshEngine.realPeers.value.find { it.id == recipientId }
-                val resolvedModel = realPeer?.deviceModel ?: "Ativo"
-                val resolvedLoc = realPeer?.location ?: "Próximo"
-                
                 peerDao.insertPeer(
                     PeerEntity(
                         id = recipientId,
                         name = realPeer?.name ?: "Zunga Peer",
-                        deviceModel = resolvedModel,
-                        location = resolvedLoc,
-                        isDirectNeighbor = true
+                        deviceModel = realPeer?.deviceModel ?: "Ativo",
+                        location = realPeer?.location ?: "Próximo",
+                        isDirectNeighbor = realPeer != null
                     )
                 )
             }
         }
+        meshEngine.dispatchMessage(message.id)
     }
 
-    // Create a new local group channel
     suspend fun createGroup(name: String) {
         val newGroupId = "group-${UUID.randomUUID().toString().take(8)}"
-        val group = GroupEntity(
-            id = newGroupId,
-            name = name,
-            creatorId = meshEngine.myNodeId,
-            membersCount = 1
+        groupDao.insertGroup(
+            GroupEntity(
+                id = newGroupId,
+                name = name,
+                creatorId = meshEngine.myNodeId,
+                membersCount = 1
+            )
         )
-        groupDao.insertGroup(group)
 
-        // Insert initial system notification message
         val welcomeMsg = MessageEntity(
             id = UUID.randomUUID().toString(),
             senderId = "sistema-zunga",
@@ -161,15 +136,10 @@ class ZungaRepository(
             receiverId = newGroupId,
             isGroup = true,
             groupId = newGroupId,
-            content = "Criaste o canal de conversação: $name. Peers próximos podem sintonizar e participar sem internet!",
+            content = "Criaste o canal de conversação: $name. As mensagens deste canal são públicas na rede mesh local.",
             timestamp = System.currentTimeMillis(),
             status = "DELIVERED"
         )
         messageDao.insertMessage(welcomeMsg)
-    }
-
-    // Clear direct neighbor states
-    suspend fun resetNeighbors() {
-        peerDao.clearDirectNeighbors()
     }
 }

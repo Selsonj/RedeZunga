@@ -66,93 +66,109 @@ val TextMuted = Color(0xFF5D5E67) // Secondary Muted Text
 class MainActivity : ComponentActivity() {
     private val viewModel: ZungaViewModel by viewModels()
 
-    private val requestBluetoothLauncher = registerForActivityResult(
+    private val requestBluetoothEnableLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            Toast.makeText(this, "Bluetooth ativado com sucesso!", Toast.LENGTH_SHORT).show()
-            viewModel.meshEngine?.startBle()
+            Toast.makeText(this, "Bluetooth ativado. A iniciar rede mesh...", Toast.LENGTH_SHORT).show()
+            ensureMeshRunning()
         } else {
-            Toast.makeText(this, "O Bluetooth deve estar ativado para a descoberta real via BLE.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "O Bluetooth é necessário para a rede mesh offline.", Toast.LENGTH_LONG).show()
         }
     }
 
-    fun checkAndPromptBluetooth() {
-        val bluetoothManager = getSystemService(android.content.Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
-        val adapter = bluetoothManager?.adapter
-        if (adapter != null && !adapter.isEnabled) {
-            try {
-                val enableBtIntent = android.content.Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)
-                requestBluetoothLauncher.launch(enableBtIntent)
-            } catch (e: Exception) {
-                android.util.Log.e("MainActivity", "Sem permissao bluetooth para abrir o dialogo de activacao", e)
-            }
-        }
-    }
-
-    private fun hasRequiredWifiP2pPermissions(): Boolean {
-        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    private fun hasRequiredBluetoothPermissions(): Boolean {
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                checkSelfPermission(android.Manifest.permission.BLUETOOTH_ADVERTISE) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == android.content.pm.PackageManager.PERMISSION_GRANTED
         } else {
             checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
     }
 
-    private fun checkHardwareStatus() {
-        val wifiManager = applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-        if (wifiManager != null && !wifiManager.isWifiEnabled) {
-            Toast.makeText(this, "Aviso: O Wi-Fi está desligado. Ative o Wi-Fi para que a rede mesh offline funcione.", Toast.LENGTH_LONG).show()
+    private fun requiredPermissions(): Array<String> {
+        val permissions = mutableListOf<String>()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            permissions.add(android.Manifest.permission.BLUETOOTH_SCAN)
+            permissions.add(android.Manifest.permission.BLUETOOTH_ADVERTISE)
+            permissions.add(android.Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            permissions.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+            permissions.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
         }
-        if (android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.S_V2) {
-            val locationManager = getSystemService(android.content.Context.LOCATION_SERVICE) as? android.location.LocationManager
-            val isGpsEnabled = locationManager?.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER) == true
-            val isNetEnabled = locationManager?.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER) == true
-            if (!isGpsEnabled && !isNetEnabled) {
-                Toast.makeText(this, "Aviso: No Android 12 ou inferior, ative a Localização do dispositivo para o Wi-Fi Direct funcionar.", Toast.LENGTH_LONG).show()
-            }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        return permissions.filter {
+            checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+    }
+
+    private fun bluetoothEnabled(): Boolean {
+        val bluetoothManager = getSystemService(android.content.Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
+        val adapter = bluetoothManager?.adapter ?: return false
+        return try {
+            adapter.isEnabled
+        } catch (e: SecurityException) {
+            false
+        }
+    }
+
+    private fun requestBluetoothEnable() {
+        try {
+            requestBluetoothEnableLauncher.launch(
+                android.content.Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)
+            )
+        } catch (e: Exception) {
+            android.util.Log.e("MainActivity", "Não foi possível abrir o diálogo de Bluetooth", e)
+            Toast.makeText(this, "Ativa o Bluetooth nas definições do aparelho.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun ensureMeshRunning() {
+        if (!hasRequiredBluetoothPermissions()) {
+            val missing = requiredPermissions()
+            if (missing.isNotEmpty()) requestPermissionLauncher.launch(missing)
+            return
+        }
+        if (!bluetoothEnabled()) {
+            requestBluetoothEnable()
+            return
+        }
+        val runtime = (application as com.example.ZungaApplication).runtime
+        if (runtime.startMesh()) {
+            com.example.service.MeshForegroundService.start(this)
         }
     }
 
     private val requestPermissionLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        if (hasRequiredWifiP2pPermissions()) {
-            Toast.makeText(this, "Permissões de rede próxima concedidas!", Toast.LENGTH_SHORT).show()
-            checkHardwareStatus()
-            viewModel.meshEngine?.startServices()
-            checkAndPromptBluetooth()
+    ) {
+        if (hasRequiredBluetoothPermissions()) {
+            ensureMeshRunning()
         } else {
-            Toast.makeText(this, "As permissões de rede próxima são necessárias para a comunicação offline.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "As permissões de Bluetooth são necessárias para a comunicação offline.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (hasRequiredBluetoothPermissions() && bluetoothEnabled()) {
+            ensureMeshRunning()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        
-        val permissions = mutableListOf(
-            android.Manifest.permission.ACCESS_FINE_LOCATION,
-            android.Manifest.permission.ACCESS_COARSE_LOCATION
-        )
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-            permissions.add(android.Manifest.permission.BLUETOOTH_SCAN)
-            permissions.add(android.Manifest.permission.BLUETOOTH_ADVERTISE)
-            permissions.add(android.Manifest.permission.BLUETOOTH_CONNECT)
-        }
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
-        }
 
-        if (hasRequiredWifiP2pPermissions()) {
-            checkHardwareStatus()
-            viewModel.meshEngine?.startServices()
-            val hasBtConnect = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            } else true
-            if (hasBtConnect) {
-                checkAndPromptBluetooth()
-            }
+        val missing = requiredPermissions()
+        if (missing.isNotEmpty()) {
+            requestPermissionLauncher.launch(missing)
+        } else if (bluetoothEnabled()) {
+            ensureMeshRunning()
         } else {
-            requestPermissionLauncher.launch(permissions.toTypedArray())
+            requestBluetoothEnable()
         }
 
         enableEdgeToEdge()
@@ -188,7 +204,6 @@ class MainActivity : ComponentActivity() {
                                     is ZungaScreen.Onboarding -> OnboardingScreen(viewModel)
                                     is ZungaScreen.Dashboard -> DashboardScreen(viewModel)
                                     is ZungaScreen.ChatRoom -> ChatRoomScreen(viewModel, screen.id, screen.name, screen.isGroup)
-                                    is ZungaScreen.VoiceCall -> VoiceCallScreen(viewModel, screen.peerName, screen.isIncoming)
                                 }
                             }
                         }
@@ -303,7 +318,7 @@ fun InitializationErrorScreen(errorText: String) {
         Spacer(modifier = Modifier.height(12.dp))
         
         Text(
-            text = "This will wipe corrupt SQLite files and re-provision crypto identity, fixing database migration issues immediately.",
+            text = "Isto apaga a base de dados SQLite local. A identidade do nó é guardada separadamente e mantém-se.",
             color = Color(0xFF5D5E67),
             fontSize = 10.sp,
             textAlign = TextAlign.Center,
@@ -442,8 +457,6 @@ fun OnboardingScreen(viewModel: ZungaViewModel) {
     var step by remember { mutableStateOf(1) }
     var inputName by remember { mutableStateOf(viewModel.myNodeName.value) }
     var selectedLocation by remember { mutableStateOf("Moçâmedes Centro, Namibe") }
-    var generatingKeys by remember { mutableStateOf(false) }
-    var keyProgress by remember { mutableStateOf(0.0f) }
     
     val locations = listOf(
         "Moçâmedes Centro, Namibe",
@@ -576,10 +589,9 @@ fun OnboardingScreen(viewModel: ZungaViewModel) {
             Spacer(modifier = Modifier.height(16.dp))
 
             Button(
-                onClick = { 
-                    step = 3
-                    generatingKeys = true
+                onClick = {
                     viewModel.updateProfile(inputName, selectedLocation)
+                    step = 3
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = SlateBackground),
                 shape = RoundedCornerShape(12.dp),
@@ -587,84 +599,65 @@ fun OnboardingScreen(viewModel: ZungaViewModel) {
                     .fillMaxWidth()
                     .height(54.dp)
             ) {
-                Text("GERAR CHAVE CRIPTOGRÁFICA", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("CONTINUAR", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             }
         } else {
-            // Key generation progress display
-            LaunchedEffect(generatingKeys) {
-                if (generatingKeys) {
-                    while (keyProgress < 1.0f) {
-                        delay(120)
-                        keyProgress += 0.08f
-                    }
-                    generatingKeys = false
-                }
-            }
-
             Column(
                 modifier = Modifier.fillMaxSize(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
-                if (generatingKeys) {
-                    CircularProgressIndicator(
-                        progress = { keyProgress },
-                        color = GoldAccent,
-                        strokeWidth = 6.dp,
-                        modifier = Modifier.size(80.dp)
-                    )
-                    Spacer(modifier = Modifier.height(24.dp))
-                    Text(
-                        text = "Gerando segredos locais...",
-                        color = GoldAccent,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Calculando par de chaves RSA-2048 para assinatura das suas mensagens offline. Isto é feito inteiramente no seu aparelho, sem servidores.",
-                        color = TextMuted,
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Filled.CheckCircle,
-                        contentDescription = "Sucesso",
-                        tint = EmeraldConnected,
-                        modifier = Modifier.size(96.dp)
-                    )
-                    Spacer(modifier = Modifier.height(24.dp))
-                    Text(
-                        text = "Identidade Criptográfica Ativa!",
-                        color = TextLight,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Sua chave pública:\n${viewModel.publicKeyStr.take(30)}...${viewModel.publicKeyStr.takeLast(30)}",
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                            .background(SlateCard, RoundedCornerShape(8.dp))
-                            .padding(12.dp)
-                    )
+                Icon(
+                    imageVector = Icons.Filled.CheckCircle,
+                    contentDescription = "Sucesso",
+                    tint = EmeraldConnected,
+                    modifier = Modifier.size(96.dp)
+                )
+                Spacer(modifier = Modifier.height(24.dp))
+                Text(
+                    text = "Identidade Local Pronta",
+                    color = TextLight,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "O teu ID de nó e as chaves de cifra ficam guardados apenas neste aparelho e são reutilizados nos próximos arranques.",
+                    color = TextMuted,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                Text(
+                    text = "ID do nó:\n${viewModel.myNodeId}",
+                    color = TextLight,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .background(SlateCard, RoundedCornerShape(8.dp))
+                        .padding(12.dp)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Fingerprint da chave pública:\n${viewModel.identityFingerprint}",
+                    color = TextMuted,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
 
-                    Spacer(modifier = Modifier.height(32.dp))
+                Spacer(modifier = Modifier.height(32.dp))
 
-                    Button(
-                        onClick = { viewModel.navigateTo(ZungaScreen.Dashboard) },
-                        colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = SlateBackground),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth(0.8f)
-                            .height(54.dp)
-                    ) {
-                        Text("ENTRAR NA REDE", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    }
+                Button(
+                    onClick = { viewModel.completeOnboarding() },
+                    colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = SlateBackground),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth(0.8f)
+                        .height(54.dp)
+                ) {
+                    Text("ENTRAR NA REDE", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 }
             }
         }
@@ -786,7 +779,7 @@ fun ChatsTab(
                         color = TextLight
                     )
                     Text(
-                        text = "Dispositivos Wi-Fi NSD ativos",
+                        text = "Rede mesh Bluetooth offline",
                         fontSize = 13.sp,
                         color = EmeraldConnected,
                         modifier = Modifier.padding(top = 2.dp)
@@ -857,7 +850,7 @@ fun ChatsTab(
                                     color = TextLight
                                 )
                                 Text(
-                                    text = "${grp.membersCount} repetidores sintonizados",
+                                    text = "Canal público mesh",
                                     fontSize = 12.sp,
                                     color = TextMuted
                                 )
@@ -942,7 +935,7 @@ fun ChatsTab(
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text(
-                                            text = if (chat.senderId == viewModel.myNodeId) "Vizinho Mesh" else chat.senderName,
+                                            text = recipientName,
                                             fontSize = 16.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = TextLight,
@@ -950,7 +943,7 @@ fun ChatsTab(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = "Ativo",
+                                            text = "Conversa",
                                             fontSize = 11.sp,
                                             color = EmeraldConnected,
                                             fontWeight = FontWeight.Bold
@@ -990,7 +983,7 @@ fun ChatsTab(
                             color = TextLight
                         )
                         Text(
-                            text = "Canais funcionam como repetidores automáticos de rádio: as mensagens são retransmitidas para todos na rede que sintonizarem esse nome.",
+                            text = "Canais públicos são propagados pela rede mesh local. As mensagens de canal não usam cifra ponta-a-ponta; usa conversas diretas para conteúdo privado.",
                             fontSize = 13.sp,
                             color = TextMuted,
                             modifier = Modifier.padding(top = 8.dp, bottom = 16.dp)
@@ -1044,27 +1037,22 @@ fun ChatsTab(
 fun HardwareStatusBanner() {
     val context = LocalContext.current
     var isBtEnabled by remember { mutableStateOf(true) }
-    var isWifiEnabled by remember { mutableStateOf(true) }
-    var isLocationEnabled by remember { mutableStateOf(true) }
 
     // Run active hardware status checks reactively
     LaunchedEffect(Unit) {
         while (true) {
             val bluetoothManager = context.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
-            isBtEnabled = bluetoothManager?.adapter?.isEnabled == true
+            isBtEnabled = try {
+                bluetoothManager?.adapter?.isEnabled == true
+            } catch (e: SecurityException) {
+                false
+            }
 
-            val wifiManager = context.applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-            isWifiEnabled = wifiManager?.isWifiEnabled == true
-
-            val locationManager = context.getSystemService(android.content.Context.LOCATION_SERVICE) as? android.location.LocationManager
-            isLocationEnabled = locationManager?.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER) == true ||
-                                locationManager?.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER) == true
-
-            delay(2000) // check status every 2 seconds
+            delay(2000)
         }
     }
 
-    if (!isBtEnabled || !isWifiEnabled || !isLocationEnabled) {
+    if (!isBtEnabled) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1075,14 +1063,14 @@ fun HardwareStatusBanner() {
                 .padding(12.dp)
         ) {
             Text(
-                text = "ALERTA: HARDWARE AD-HOC INATIVO",
+                text = "ALERTA: BLUETOOTH DESLIGADO",
                 color = Color(0xFF410002),
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.sp
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Para que a descoberta local real funcione entre aparelhos sem internet na província do Namibe, o Wi-Fi, Bluetooth e GPS (Localização) devem estar ativados.",
+                text = "A rede mesh offline do RedeZunga usa Bluetooth. Ativa o Bluetooth para descobrir e ligar aos vizinhos.",
                 color = Color(0xFF410002),
                 fontSize = 11.sp
             )
@@ -1091,204 +1079,22 @@ fun HardwareStatusBanner() {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                if (!isBtEnabled) {
-                    Button(
-                        onClick = {
-                            try {
-                                val enableBtIntent = android.content.Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)
-                                context.startActivity(enableBtIntent)
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "Ative o Bluetooth nas configurações rápidas do aparelho.", Toast.LENGTH_LONG).show()
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFBA1A1A)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Icon(Icons.Filled.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("ATIVAR BT", fontSize = 10.sp, color = Color.White)
-                    }
-                }
-                if (!isWifiEnabled) {
-                    Button(
-                        onClick = {
-                            try {
-                                if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
-                                    val wifiManager = context.applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-                                    wifiManager?.isWifiEnabled = true
-                                } else {
-                                    context.startActivity(android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
-                                }
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "Ative o Wi-Fi nas configurações.", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFBA1A1A)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Icon(Icons.Filled.Wifi, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("ATIVAR WI-FI", fontSize = 10.sp, color = Color.White)
-                    }
-                }
-                if (!isLocationEnabled) {
-                    Button(
-                        onClick = {
-                            try {
-                                context.startActivity(android.content.Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-                            } catch (e: Exception) {}
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFBA1A1A)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Icon(Icons.Filled.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("ATIVAR GPS", fontSize = 10.sp, color = Color.White)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun OfflineConnectionAssistant(viewModel: ZungaViewModel) {
-    val context = LocalContext.current
-    var isExpanded by remember { mutableStateOf(false) }
-    val connectionStatus by viewModel.connectionStatus.collectAsStateWithLifecycle()
-
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        colors = CardDefaults.cardColors(containerColor = SlateCard),
-        shape = RoundedCornerShape(16.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, GoldAccent.copy(alpha = 0.35f))
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { isExpanded = !isExpanded },
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Filled.WifiTethering,
-                        contentDescription = "Hotspot",
-                        tint = GoldAccent,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = "Ligar Aparelhos Estranhos",
-                            color = TextLight,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Como funciona a conexão sem roteador?",
-                            color = TextMuted,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-                Icon(
-                    imageVector = if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = "Expandir",
-                    tint = GoldAccent
-                )
-            }
-
-            if (isExpanded) {
-                Spacer(modifier = Modifier.height(14.dp))
-                
-                Text(
-                    text = "Para que telemóveis novos ou estranhos se conectem sem internet nem roteador doméstico, o ZungaMesh permite buscar e aceder a redes locais ad-hoc nas proximidades do Namibe de forma imediata.",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    lineHeight = 15.sp
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SlateCardSecondary)
-                        .padding(12.dp)
-                ) {
-                    Text(
-                        text = "CONEXÃO P2P DIRECTA",
-                        color = GoldAccent,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Unir à Rede do Vizinho",
-                        color = TextLight,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(vertical = 4.dp)
-                    )
-                    Text(
-                        text = "O sistema ligará o seu Wi-Fi diretamente ao ponto de transmissão offline 'ZungaMesh' mais próximo e restabelecerá a comunicação local para chats e chamadas.",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        lineHeight = 14.sp
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Button(
-                        onClick = { viewModel.connectToZungaHotspot(context) },
-                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldConnected, contentColor = Color.White),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth().height(40.dp)
-                    ) {
-                        Icon(Icons.Filled.Wifi, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("PROCURAR E UNIR VIZINHO", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                if (connectionStatus != null) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(GoldAccent.copy(alpha = 0.12f))
-                            .padding(8.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = connectionStatus ?: "",
-                                color = TextLight,
-                                fontSize = 11.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(
-                                onClick = { viewModel.resetConnectionStatus() },
-                                modifier = Modifier.size(20.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Fechar",
-                                    tint = TextMuted,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
+                Button(
+                    onClick = {
+                        try {
+                            val enableBtIntent = android.content.Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                            context.startActivity(enableBtIntent)
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "Ative o Bluetooth nas definições do aparelho.", Toast.LENGTH_LONG).show()
                         }
-                    }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFBA1A1A)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Icon(Icons.Filled.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("ATIVAR BLUETOOTH", fontSize = 10.sp, color = Color.White)
                 }
             }
         }
@@ -1324,10 +1130,6 @@ fun PeersTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        OfflineConnectionAssistant(viewModel)
-
-        Spacer(modifier = Modifier.height(8.dp))
-
         if (peers.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -1339,7 +1141,7 @@ fun PeersTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
                     CircularProgressIndicator(color = GoldAccent)
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "Escaneando vizinhos locais via Wi-Fi NSD e Bluetooth...\nCertifique-se de que o outro dispositivo tem o ZungaMesh aberto.",
+                        text = "Escaneando vizinhos locais via Bluetooth...\nCertifique-se de que o outro dispositivo tem o RedeZunga aberto.",
                         color = TextMuted,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center,
@@ -1405,28 +1207,20 @@ fun PeersTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (peer.isDirectNeighbor) "Alcance Direto (1 Hop)" else "Multi-hop (Repetidores)",
+                                        text = "Ligado por Bluetooth",
                                         fontSize = 11.sp,
-                                        color = if (peer.isDirectNeighbor) EmeraldConnected else GoldAccent,
+                                        color = EmeraldConnected,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
                             }
 
-                            // Quick action triggers
-                            Row {
-                                IconButton(
-                                    onClick = { viewModel.initiateVoiceCall(peer.id, peer.name) }
-                                ) {
-                                    Icon(Icons.Filled.Phone, contentDescription = "Ligar", tint = GoldAccent)
+                            IconButton(
+                                onClick = {
+                                    viewModel.navigateTo(ZungaScreen.ChatRoom(peer.id, peer.name, isGroup = false))
                                 }
-                                IconButton(
-                                    onClick = {
-                                        viewModel.navigateTo(ZungaScreen.ChatRoom(peer.id, peer.name, isGroup = false))
-                                    }
-                                ) {
-                                    Icon(Icons.Filled.Chat, contentDescription = "Chat", tint = TextLight)
-                                }
+                            ) {
+                                Icon(Icons.Filled.Chat, contentDescription = "Chat", tint = TextLight)
                             }
                         }
                     }
@@ -1438,8 +1232,6 @@ fun PeersTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
 
 @Composable
 fun MeshMapTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
-    val hopsHistory by viewModel.routingHopsTrace.collectAsStateWithLifecycle()
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1447,14 +1239,14 @@ fun MeshMapTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "Mapa da Rede Mesh Namibe",
+            text = "Mapa da Rede Mesh",
             fontSize = 24.sp,
             fontWeight = FontWeight.Bold,
             color = TextLight,
             modifier = Modifier.align(Alignment.Start)
         )
         Text(
-            text = "Visualização em tempo real das conexões físicas e lógicas descentralizadas.",
+            text = "Vizinhos actualmente ligados por Bluetooth neste dispositivo.",
             fontSize = 12.sp,
             color = TextMuted,
             modifier = Modifier
@@ -1517,7 +1309,7 @@ fun MeshMapTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
 
             // Labels overlaid
             Text(
-                text = "EU (Você)",
+                text = "TU",
                 color = GoldAccent,
                 fontWeight = FontWeight.Bold,
                 fontSize = 10.sp,
@@ -1527,7 +1319,7 @@ fun MeshMapTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
             )
             
             Text(
-                text = "Peers conectados: ${peers.size}",
+                text = "Vizinhos ligados: ${peers.size}",
                 color = TextLight,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -1541,92 +1333,29 @@ fun MeshMapTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // Traceback diagnostics section
-        Card(
-            colors = CardDefaults.cardColors(containerColor = SlateCard),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "DIAGNÓSTICO DO ROTEADOR P2P",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextMuted,
-                    letterSpacing = 1.sp
-                )
-                
-                Spacer(modifier = Modifier.height(10.dp))
-                
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.NetworkCheck, contentDescription = "Router status", tint = GoldAccent)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Função de Repetidor (Router)", color = TextLight, fontSize = 14.sp)
-                    }
-                    Text(
-                        text = "ATIVO",
-                        color = EmeraldConnected,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Text(
-                    text = "Último rastreamento de salto (Message Hops Trace):",
-                    fontSize = 12.sp,
-                    color = TextMuted,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                if (hopsHistory.isEmpty()) {
-                    Text(
-                        text = "Envie uma mensagem em um chat para rastrear o caminho mecânico dos pacotes.",
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                        fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(SlateCardSecondary, RoundedCornerShape(8.dp))
-                            .padding(12.dp)
-                    )
-                } else {
+        if (peers.isEmpty()) {
+            Text(
+                text = "Sem vizinhos ligados. Ativa o Bluetooth e aproxima outro dispositivo com o RedeZunga aberto.",
+                color = TextMuted,
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center
+            )
+        } else {
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                peers.forEach { peer ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(SlateCardSecondary, RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SlateCard)
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        hopsHistory.forEachIndexed { idx, hop ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Icon(
-                                        imageVector = if (idx == 0) Icons.Filled.PersonPin else if (idx == hopsHistory.size - 1) Icons.Filled.CellTower else Icons.Filled.AltRoute,
-                                        contentDescription = "Salto",
-                                        tint = if (idx == hopsHistory.size - 1) GoldAccent else TextLight,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Text(hop.split(" ").firstOrNull() ?: hop, color = TextLight, fontSize = 9.sp)
-                                }
-                                if (idx < hopsHistory.size - 1) {
-                                    Icon(
-                                        imageVector = Icons.Filled.TrendingFlat,
-                                        contentDescription = "Frente",
-                                        tint = GoldAccent,
-                                        modifier = Modifier
-                                            .padding(horizontal = 4.dp)
-                                            .size(16.dp)
-                                    )
-                                }
-                            }
+                        Icon(Icons.Filled.Bluetooth, contentDescription = null, tint = GoldAccent)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(peer.name, color = TextLight, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text("${peer.deviceModel} • ${peer.location}", color = TextMuted, fontSize = 11.sp)
                         }
                     }
                 }
@@ -1638,7 +1367,6 @@ fun MeshMapTab(viewModel: ZungaViewModel, peers: List<PeerEntity>) {
 @Composable
 fun ProfileTab(viewModel: ZungaViewModel, name: String, location: String) {
     val context = LocalContext.current
-    val isBatterySaver by viewModel.isBatterySaver.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier
@@ -1669,7 +1397,7 @@ fun ProfileTab(viewModel: ZungaViewModel, name: String, location: String) {
                 Column {
                     Text(name, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = TextLight)
                     Text(location, color = TextMuted, fontSize = 14.sp)
-                    Text("Node ID: ${viewModel.myNodeId.take(12)}...", color = GoldAccent, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("Node ID: ${viewModel.myNodeId}", color = GoldAccent, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 }
             }
         }
@@ -1681,7 +1409,7 @@ fun ProfileTab(viewModel: ZungaViewModel, name: String, location: String) {
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(
-                    text = "CHAVE CRIPTOGRÁFICA REDE ZUNGA",
+                    text = "IDENTIDADE E CIFRA REDE ZUNGA",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = TextMuted,
@@ -1689,12 +1417,12 @@ fun ProfileTab(viewModel: ZungaViewModel, name: String, location: String) {
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "Suas conversas privadas usam end-to-end encryption. Suas chaves públicas são anexadas automaticamente durante a descoberta mDNS.",
+                    text = "Conversas diretas usam E2EE (ECDH P-256 + AES-256-GCM). A chave pública do vizinho é fixada no primeiro handshake Bluetooth (TOFU). Os canais de grupo são públicos.",
                     fontSize = 12.sp,
                     color = TextMuted
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1703,53 +1431,42 @@ fun ProfileTab(viewModel: ZungaViewModel, name: String, location: String) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = viewModel.publicKeyStr.take(38) + "...",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        color = TextLight
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Chave pública",
+                            fontSize = 10.sp,
+                            color = TextMuted
+                        )
+                        Text(
+                            text = viewModel.publicKeyStr.take(46) + "...",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = TextLight
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Fingerprint",
+                            fontSize = 10.sp,
+                            color = TextMuted
+                        )
+                        Text(
+                            text = viewModel.identityFingerprint,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            color = TextLight
+                        )
+                    }
                     IconButton(
                         onClick = {
+                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            clipboard?.setPrimaryClip(
+                                android.content.ClipData.newPlainText("Chave pública Rede Zunga", viewModel.publicKeyStr)
+                            )
                             Toast.makeText(context, "Chave pública copiada para área de transferência!", Toast.LENGTH_SHORT).show()
                         }
                     ) {
                         Icon(Icons.Filled.ContentCopy, contentDescription = "Copiar", tint = GoldAccent)
                     }
-                }
-            }
-        }
-
-        // Options toggles
-        Card(
-            colors = CardDefaults.cardColors(containerColor = SlateCard),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "OTIMIZAÇÕES DE ENERGIA",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextMuted,
-                    letterSpacing = 1.sp
-                )
-                
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Modo Bateria Baixa (África)", color = TextLight, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                        Text("Diminui o ping de handshake para 30 segundos, economizando até 40% de bateria de rádio.", color = TextMuted, fontSize = 12.sp)
-                    }
-                    Switch(
-                        checked = isBatterySaver,
-                        onCheckedChange = { viewModel.setBatterySaverEnabled(it) },
-                        colors = SwitchDefaults.colors(checkedTrackColor = GoldAccent, checkedThumbColor = SlateBackground)
-                    )
                 }
             }
         }
@@ -1819,11 +1536,6 @@ fun ChatRoomScreen(
                 )
             }
 
-            if (!isGroup) {
-                IconButton(onClick = { viewModel.initiateVoiceCall(id, name) }) {
-                    Icon(Icons.Filled.Phone, contentDescription = "Voz", tint = GoldAccent)
-                }
-            }
         }
 
         // Messages list
@@ -1880,7 +1592,17 @@ fun ChatRoomScreen(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = if (msg.hopCount > 1) "via repetição (hops: ${msg.hopCount})" else "direct link",
+                                    text = if (isMyMessage) {
+                                        when (msg.status) {
+                                            "DELIVERED" -> "entregue"
+                                            "SENT" -> "enviada"
+                                            else -> "pendente"
+                                        }
+                                    } else if (msg.hopCount > 1) {
+                                        "via repetidor (hops: ${msg.hopCount})"
+                                    } else {
+                                        "directo"
+                                    },
                                     fontSize = 9.sp,
                                     color = if (isMyMessage) SlateBackground.copy(alpha = 0.5f) else TextMuted
                                 )
@@ -1907,21 +1629,6 @@ fun ChatRoomScreen(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .background(SlateCardSecondary, CircleShape)
-                    .clickable {
-                        // Simulate audio clip attachment dialog
-                        inputMsgField = "🎤 [Áudio de Voz - 4s]"
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Filled.Mic, contentDescription = "Audio", tint = GoldAccent)
-            }
-
-            Spacer(modifier = Modifier.width(8.dp))
-
             OutlinedTextField(
                 value = inputMsgField,
                 onValueChange = { inputMsgField = it },
@@ -1954,142 +1661,6 @@ fun ChatRoomScreen(
                 modifier = Modifier.size(44.dp)
             ) {
                 Icon(Icons.Filled.Send, contentDescription = "Enviar", modifier = Modifier.size(18.dp))
-            }
-        }
-    }
-}
-
-@Composable
-fun VoiceCallScreen(viewModel: ZungaViewModel, peerName: String, isIncoming: Boolean) {
-    val callState by viewModel.callStateStr.collectAsStateWithLifecycle()
-    val durationCount by viewModel.callDurationCount.collectAsStateWithLifecycle()
-    
-    // Wave pulse visual animation specs
-    val infiniteTransition = rememberInfiniteTransition()
-    val pulseSize by infiniteTransition.animateFloat(
-        initialValue = 180f,
-        targetValue = 240f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        )
-    )
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(SlateBackground)
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        // Back/Status header
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Start
-        ) {
-            Text(
-                text = "Rede Voip Mesh Offline",
-                color = GoldAccent,
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.sp,
-                letterSpacing = 2.sp
-            )
-        }
-
-        // Pulse audio canvas visualization
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(300.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            if (callState == "CONNECTED") {
-                Box(
-                    modifier = Modifier
-                        .size(pulseSize.dp)
-                        .border(1.5.dp, GoldAccent.copy(alpha = 0.4f), CircleShape)
-                )
-            }
-            
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(
-                    modifier = Modifier
-                        .size(110.dp)
-                        .background(SlateCard, CircleShape)
-                        .border(2.dp, GoldAccent, CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Filled.RecordVoiceOver, contentDescription = "Voice", tint = GoldAccent, modifier = Modifier.size(54.dp))
-                }
-                
-                Spacer(modifier = Modifier.height(20.dp))
-                
-                Text(
-                    text = peerName,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextLight
-                )
-
-                Text(
-                    text = if (callState == "RINGING") {
-                        if (isIncoming) "CHAMADA DE VOZ A RECEBER" else "CHAMANDO VIZINHO..."
-                    } else {
-                        val min = durationCount / 60
-                        val sec = durationCount % 60
-                        String.format("CONECTADO • %02d:%02d", min, sec)
-                    },
-                    fontSize = 13.sp,
-                    color = if (callState == "RINGING") GoldAccent else EmeraldConnected,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(top = 8.dp)
-                )
-            }
-        }
-
-        // Toggles & answer/decline controls
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            Text(
-                text = "Esta chamada usa WebRTC DataChannels transmitidos diretamente via sockets P2P, garantindo latência ultrabaixa sem internet.",
-                fontSize = 11.sp,
-                color = TextMuted,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (callState == "RINGING" && isIncoming) {
-                    // Accept call button green
-                    IconButton(
-                        onClick = { viewModel.acceptCall() },
-                        modifier = Modifier
-                            .size(68.dp)
-                            .background(EmeraldConnected, CircleShape)
-                    ) {
-                        Icon(Icons.Filled.Call, contentDescription = "Aceitar", tint = TextLight, modifier = Modifier.size(32.dp))
-                    }
-                    
-                    Spacer(modifier = Modifier.width(32.dp))
-                }
-
-                // Hang Up call button red
-                IconButton(
-                    onClick = { viewModel.hangUpCall() },
-                    modifier = Modifier
-                        .size(68.dp)
-                        .background(CrimsonAccent, CircleShape)
-                ) {
-                    Icon(Icons.Filled.CallEnd, contentDescription = "Desligar", tint = TextLight, modifier = Modifier.size(32.dp))
-                }
             }
         }
     }

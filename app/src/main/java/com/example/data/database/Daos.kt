@@ -38,11 +38,11 @@ interface MessageDao {
     @Query("SELECT * FROM messages ORDER BY timestamp DESC")
     fun getAllMessages(): Flow<List<MessageEntity>>
 
-    // Retrieve active chat summaries (latest message per recipient or sender)
+    // Retrieve active chat summaries: the newest message per conversation key.
     @Query("""
-        SELECT * FROM messages 
-        WHERE id IN (
-            SELECT MAX(id) FROM messages 
+        SELECT * FROM messages
+        WHERE timestamp IN (
+            SELECT MAX(timestamp) FROM messages
             GROUP BY CASE WHEN isGroup = 1 THEN receiverId ELSE (CASE WHEN senderId = :myId THEN receiverId ELSE senderId END) END
         )
         ORDER BY timestamp DESC
@@ -55,7 +55,7 @@ interface MessageDao {
     @Query("UPDATE messages SET status = :status WHERE id = :messageId")
     suspend fun updateMessageStatus(messageId: String, status: String)
 
-    @Query("SELECT * FROM messages WHERE status = 'PENDING' ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE status IN ('PENDING', 'SENT') ORDER BY timestamp ASC")
     suspend fun getPendingOfflineMessages(): List<MessageEntity>
 }
 

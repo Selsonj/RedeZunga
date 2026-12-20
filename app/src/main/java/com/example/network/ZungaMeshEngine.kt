@@ -1,844 +1,605 @@
 package com.example.network
 
 import android.content.Context
-import android.net.nsd.NsdManager
-import android.net.nsd.NsdServiceInfo
-import android.os.Build
 import android.util.Log
+import com.example.data.database.GroupEntity
 import com.example.data.database.MessageEntity
 import com.example.data.database.PeerEntity
+import com.example.data.database.ZungaDatabase
 import com.example.network.transport.BluetoothMeshTransport
-import com.example.security.ZungaCryptography
-import kotlinx.coroutines.*
+import com.example.protocol.MeshPacket
+import com.example.protocol.MeshPacketCodec
+import com.example.protocol.MeshPacketType
+import com.example.protocol.PacketDeduplicator
+import com.example.security.IdentityStore
+import com.example.security.MeshCrypto
+import com.example.security.PeerKeyStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.PrintWriter
-import java.net.ServerSocket
-import java.net.Socket
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
+/**
+ * v1 mesh engine: identity, signed envelope validation, E2EE for direct
+ * messages, multi-hop flooding with TTL/duplicate protection, store-and-forward
+ * for the local sender, end-to-end ACK and periodic retry.
+ */
 class ZungaMeshEngine(
     private val context: Context,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val database: ZungaDatabase,
+    private val identityStore: IdentityStore
 ) {
-    private val TAG = "ZungaMeshEngine"
-    private val SERVICE_TYPE = "_zungamesh._tcp."
-    private val DEFAULT_PORT = 18181
+    private val tag = "ZungaMeshEngine"
+    private val peerKeyStore = PeerKeyStore(context)
+    private val deduplicator = PacketDeduplicator(maxEntries = 2048, ttlMs = 15 * 60 * 1000L)
+    private val lock = Any()
 
-    // Node configuration
-    var myNodeId = UUID.randomUUID().toString()
-    var myNodeName = "Zunga " + Build.MODEL.take(6)
-    var myLocation = "Centro, Moçâmedes"
-    var isBatterySaverEnabled = false
+    val myNodeId: String get() = identityStore.nodeId
+    var myNodeName: String
+        get() = identityStore.nodeName
+        set(value) = identityStore.updateProfile(value, identityStore.location)
+    var myLocation: String
+        get() = identityStore.location
+        set(value) = identityStore.updateProfile(identityStore.nodeName, value)
+    val myPublicKeyString: String get() = identityStore.publicKeyBase64
+    val fingerprint: String get() = identityStore.fingerprint
 
-    private val keyPair by lazy { ZungaCryptography.generateKeyPair() }
-    val myPublicKeyString by lazy { ZungaCryptography.publicKeyToString(keyPair.public) }
-
-    // Thread-safe map to store discovered peer public keys
-    private val peerPublicKeys = java.util.concurrent.ConcurrentHashMap<String, String>()
-
-    // Instância do MeshRouter para roteamento dinâmico multi-hop
-    private val database by lazy { com.example.data.database.ZungaDatabase.getDatabase(context) }
-    val meshRouter by lazy {
-        MeshRouter(
-            myNodeId = myNodeId,
-            myNodeName = myNodeName,
-            database = database,
-            scope = scope,
-            getDirectNeighbors = { _realPeers.value },
-            transmitPacket = ::transmitRawPacket,
-            onLocalMessageReceived = ::processLocalPacket
-        )
-    }
-
-    // State flows
     private val _realPeers = MutableStateFlow<List<PeerEntity>>(emptyList())
-    val realPeers = _realPeers.asStateFlow()
-
-    private val _simulatedPeers = MutableStateFlow<List<PeerEntity>>(emptyList())
-    val simulatedPeers = _simulatedPeers.asStateFlow()
-
-    private val _isSimulatorMode = MutableStateFlow(false)
-    val isSimulatorMode = _isSimulatorMode.asStateFlow()
+    val realPeers: StateFlow<List<PeerEntity>> = _realPeers.asStateFlow()
 
     private val _networkingActive = MutableStateFlow(false)
-    val networkingActive = _networkingActive.asStateFlow()
+    val networkingActive: StateFlow<Boolean> = _networkingActive.asStateFlow()
 
-    private val _routingHopsTrace = MutableStateFlow<List<String>>(emptyList())
-    val routingHopsTrace = _routingHopsTrace.asStateFlow()
+    private data class PendingOutgoing(
+        val messageId: String,
+        val content: String,
+        val recipientId: String,
+        val isGroup: Boolean,
+        val groupId: String?,
+        val groupName: String?,
+        val timestamp: Long
+    )
 
-    // Real Socket references
-    private var serverSocket: ServerSocket? = null
-    private var nsdManager: NsdManager? = null
-    private var registrationListener: NsdManager.RegistrationListener? = null
-    private var discoveryListener: NsdManager.DiscoveryListener? = null
-    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
+    private data class RelayEntry(
+        val packet: MeshPacket,
+        val expiresAt: Long,
+        var lastSentAt: Long
+    )
 
-    // Bluetooth Hardware References
-    private val bluetoothManager by lazy { context.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager }
-    private val bluetoothAdapter by lazy { bluetoothManager?.adapter }
-    private var advertiseCallback: android.bluetooth.le.AdvertiseCallback? = null
-    private var scanCallback: android.bluetooth.le.ScanCallback? = null
+    private val pendingOutgoing = ConcurrentHashMap<String, PendingOutgoing>()
+    private val pendingPackets = ConcurrentHashMap<String, MeshPacket>()
+    private val lastAttemptAt = ConcurrentHashMap<String, Long>()
+    private val relayStore = ConcurrentHashMap<String, RelayEntry>()
 
-    // Dedicated Experimental Bluetooth Mesh Transport
-    val bluetoothMeshTransport by lazy {
+    private var retryJob: Job? = null
+    private var onMessageReceivedListener: ((MessageEntity) -> Unit)? = null
+    private var onMessageDeliveredListener: ((String) -> Unit)? = null
+    private var onMessageStateChangedListener: ((String, String) -> Unit)? = null
+
+    private val transport: BluetoothMeshTransport by lazy {
         BluetoothMeshTransport(
             context = context,
             scope = scope,
-            myNodeId = myNodeId,
-            myNodeName = myNodeName,
-            onPeersDiscovered = { btPeers ->
-                _realPeers.value = btPeers
-            },
-            onPacketReceived = { packet ->
-                processLocalPacket(packet)
-            },
-            onStateChanged = { stateName ->
-                Log.d(TAG, "[BluetoothMesh] State changed: $stateName")
-            }
+            myNodeIdProvider = { identityStore.nodeId },
+            myNodeNameProvider = { identityStore.nodeName },
+            myPublicKeyProvider = { identityStore.publicKeyBase64 },
+            myLocationProvider = { identityStore.location },
+            onPeerConnected = ::handlePeerConnected,
+            onPeerDisconnected = ::handlePeerDisconnected,
+            onPacketReceived = ::handleIncomingLine,
+            onStateChanged = { state -> Log.d(tag, "[BluetoothMesh] Estado: $state") }
         )
-    }
-
-    // Message listener to pipe incoming messages down to ViewModel
-    private var onMessageReceivedListener: ((MessageEntity) -> Unit)? = null
-
-    // Call signaling listener to pipe incoming voice call events to ViewModel
-    private var onCallSignalReceivedListener: ((senderId: String, senderName: String, signal: String) -> Unit)? = null
-
-    init {
-        nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     }
 
     fun setOnMessageReceivedListener(listener: (MessageEntity) -> Unit) {
         onMessageReceivedListener = listener
     }
 
-    fun setOnCallSignalReceivedListener(listener: (senderId: String, senderName: String, signal: String) -> Unit) {
-        onCallSignalReceivedListener = listener
+    fun setOnMessageDeliveredListener(listener: (String) -> Unit) {
+        onMessageDeliveredListener = listener
     }
 
-    fun setSimulatorMode(isActive: Boolean) {
-        _isSimulatorMode.value = isActive
+    fun setOnMessageStateChangedListener(listener: (String, String) -> Unit) {
+        onMessageStateChangedListener = listener
     }
 
-    /**
-     * Start rede zunga services: Bluetooth Mesh ONLY for experiment/bluetooth-mesh
-     */
-    fun startServices() {
-        _networkingActive.value = true
-        // Disabled for Bluetooth Mesh experiment:
-        // startTcpServer()
-        // startNsd()
-        // startWifiDirect()
-        // startBle()
-        
-        bluetoothMeshTransport.start()
-    }
-
-    fun startTcpServer() {
-        scope.launch(Dispatchers.IO) {
-            try {
-                if (serverSocket == null || serverSocket?.isClosed == true) {
-                    serverSocket = ServerSocket(DEFAULT_PORT)
-                    Log.d(TAG, "ServerSocket started on port $DEFAULT_PORT")
-                    listenForSockets()
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error starting local TCP server", e)
-            }
-        }
-    }
-
-    fun startNsd() {
-        scope.launch(Dispatchers.IO) {
-            try {
-                // Acquire MulticastLock to receive mDNS (NSD) packets on physical devices
-                if (multicastLock == null || multicastLock?.isHeld == false) {
-                    val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-                    if (wifiManager != null) {
-                        multicastLock = wifiManager.createMulticastLock("ZungaMeshMulticastLock").apply {
-                            setReferenceCounted(false)
-                            acquire()
-                        }
-                        Log.d(TAG, "Acquired WiFi MulticastLock")
-                    }
-                }
-                if (registrationListener == null) {
-                    registerNsdService()
-                }
-                if (discoveryListener == null) {
-                    startNsdDiscovery()
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error registering NSD local network discovery", e)
-            }
-        }
-    }
-
-    fun startWifiDirect() {
-        // Disabled for experiment/bluetooth-mesh branch
-    }
-
-    fun startBle() {
-        scope.launch(Dispatchers.IO) {
-            try {
-                startBleAdvertising()
-                startBleScanning()
-            } catch (e: Exception) {
-                Log.e(TAG, "Error initializing BLE hardware mesh advertise/scan", e)
-            }
-        }
+    fun updateProfile(name: String, newLocation: String) {
+        identityStore.updateProfile(name, newLocation)
     }
 
     /**
-     * Terminate Bluetooth Mesh transport
+     * Starts the Bluetooth transport. Returns false when Bluetooth is off or
+     * permission is missing; Activity calls this again when the user enables
+     * Bluetooth or grants permission.
      */
+    fun startServices(): Boolean {
+        if (_networkingActive.value) return true
+        val started = try {
+            transport.start()
+        } catch (e: Exception) {
+            Log.e(tag, "Erro ao iniciar o transporte", e)
+            false
+        }
+        _networkingActive.value = started
+        if (!started) return false
+        loadPendingFromDatabase()
+        startTicker()
+        return true
+    }
+
     fun stopServices() {
         if (!_networkingActive.value) return
         _networkingActive.value = false
-
-        scope.launch(Dispatchers.IO) {
-            try {
-                bluetoothMeshTransport.stop()
-            } catch (e: Exception) {
-                Log.e(TAG, "[BluetoothMesh] Error stopping services", e)
-            }
-        }
-    }
-
-    /**
-     * 1. Register local service using NsdManager so nearby nodes find us
-     */
-    private fun registerNsdService() {
-        val serviceInfo = NsdServiceInfo().apply {
-            serviceName = "Zunga-${myNodeId.take(8)}"
-            serviceType = SERVICE_TYPE
-            port = DEFAULT_PORT
-        }
-
-        registrationListener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(info: NsdServiceInfo) {
-                Log.d(TAG, "NSD Service registered: ${info.serviceName}")
-            }
-            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
-                Log.e(TAG, "NSD service registration failed: $errorCode")
-            }
-            override fun onServiceUnregistered(info: NsdServiceInfo) {
-                Log.d(TAG, "NSD service unregistered: ${info.serviceName}")
-            }
-            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {
-                Log.e(TAG, "NSD service unregistration failed: $errorCode")
-            }
-        }
-
-        nsdManager?.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, registrationListener)
-    }
-
-    /**
-     * 2. Start discovering nearby nodes
-     */
-    private fun startNsdDiscovery() {
-        discoveryListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) {
-                Log.d(TAG, "NSD Discovery started")
-            }
-
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                Log.d(TAG, "Service found: ${serviceInfo.serviceName}")
-                if (serviceInfo.serviceType != SERVICE_TYPE) return
-                // Check that it's from Rede Zunga but not ourselves
-                if (serviceInfo.serviceName.contains("Zunga") && !serviceInfo.serviceName.endsWith(myNodeId.take(8))) {
-                    nsdManager?.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                            Log.e(TAG, "Resolve failed for nearby node: $errorCode")
-                        }
-
-                        override fun onServiceResolved(resolvedInfo: NsdServiceInfo) {
-                            val hostAddress = resolvedInfo.host.hostAddress
-                            val hostPort = resolvedInfo.port
-                            Log.d(TAG, "Resolved neighbor: ${resolvedInfo.serviceName} at $hostAddress:$hostPort")
-                            connectToNeighbor(hostAddress, hostPort, resolvedInfo.serviceName)
-                        }
-                    })
-                }
-            }
-
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                Log.d(TAG, "Service lost: ${serviceInfo.serviceName}")
-                removePeerByName(serviceInfo.serviceName)
-            }
-
-            override fun onDiscoveryStopped(regType: String) {
-                Log.d(TAG, "Discovery stopped")
-            }
-
-            override fun onStartDiscoveryFailed(regType: String, errorCode: Int) {
-                Log.e(TAG, "Discovery start failed: $errorCode")
-                nsdManager?.stopServiceDiscovery(this)
-            }
-
-            override fun onStopDiscoveryFailed(regType: String, errorCode: Int) {
-                Log.e(TAG, "Discovery stop failed: $errorCode")
-            }
-        }
-
-        nsdManager?.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-    }
-
-    /**
-     * 3. Background TCP server loop listening for incoming handshakes and packets
-     */
-    private suspend fun listenForSockets() = withContext(Dispatchers.IO) {
-        while (isActive && serverSocket != null) {
-            try {
-                val socket = serverSocket?.accept() ?: break
-                launch { handleIncomingConnection(socket) }
-            } catch (e: Exception) {
-                // Socket closed
-                break
-            }
-        }
-    }
-
-    /**
-     * 4. Perform Handshake and packet streaming over Socket channel
-     */
-    private suspend fun handleIncomingConnection(socket: Socket) = withContext(Dispatchers.IO) {
+        retryJob?.cancel()
+        retryJob = null
         try {
-            val reader = BufferedReader(InputStreamReader(socket.inputStream))
-            val writer = PrintWriter(socket.outputStream, true)
-
-            // Step A: Send Handshake Invitation
-            val handshakeOut = JSONObject().apply {
-                put("type", "HANDSHAKE")
-                put("nodeId", myNodeId)
-                put("name", myNodeName)
-                put("location", myLocation)
-                put("deviceModel", Build.MODEL)
-                put("publicKey", myPublicKeyString)
-            }
-            writer.println(handshakeOut.toString())
-
-            // Step B: Receive Handshake or Direct Packet
-            val line = reader.readLine() ?: return@withContext
-            val packet = JSONObject(line)
-            val packetType = packet.optString("type")
-
-            if (packetType == "HANDSHAKE") {
-                val peerId = packet.getString("nodeId")
-                val peerName = packet.getString("name")
-                val peerLoc = packet.getString("location")
-                val peerModel = packet.getString("deviceModel")
-                val peerPublicKey = packet.optString("publicKey")
-
-                if (peerPublicKey.isNotEmpty()) {
-                    peerPublicKeys[peerId] = peerPublicKey
-                }
-
-                val isP2pIp = socket.inetAddress.hostAddress?.startsWith("192.168.49.") == true
-                val finalConnectionType = if (isP2pIp) "WIFI_DIRECT" else "WIFI_LOCAL"
-
-                val updatedPeer = PeerEntity(
-                    id = peerId,
-                    name = peerName,
-                    deviceModel = peerModel,
-                    location = peerLoc,
-                    isDirectNeighbor = true,
-                    connectionType = finalConnectionType,
-                    ipAddress = socket.inetAddress.hostAddress,
-                    port = DEFAULT_PORT
-                )
-
-                // Update peer list: remove temporary p2p/MAC entries and consolidate into real UUID peer
-                val updatedList = _realPeers.value.toMutableList().apply {
-                    removeAll { it.id == peerId || it.id.startsWith("p2p-") || (it.ipAddress != null && it.ipAddress == socket.inetAddress.hostAddress) }
-                    add(updatedPeer)
-                }
-                _realPeers.value = updatedList
-                database.peerDao().insertPeer(updatedPeer)
-
-                // Update direct route in routing table
-                meshRouter.updateRoute(
-                    com.example.data.database.RouteTable(
-                        destinationNodeId = peerId,
-                        nextHopNodeId = peerId,
-                        hopCount = 1,
-                        lastSeen = System.currentTimeMillis(),
-                        connectionType = finalConnectionType
-                    )
-                )
-
-                // Read subsequent streamed packets
-                while (isActive) {
-                    val streamLine = reader.readLine() ?: break
-                    val streamPacket = JSONObject(streamLine)
-                    handleIncomingPacket(streamPacket)
-                }
-            } else if (packetType == "CHAT" || packetType == "CALL") {
-                // Directly handle transaction packets sent over short-lived sockets
-                handleIncomingPacket(packet)
-            }
+            transport.stop()
         } catch (e: Exception) {
-            Log.e(TAG, "Error handling incoming client socket connection", e)
-        } finally {
-            try { socket.close() } catch (e: Exception) {}
+            Log.e(tag, "Erro ao parar o transporte", e)
         }
+        relayStore.clear()
     }
 
-    /**
-     * Process received Wi-Fi packet by handing it to the MeshRouter
-     */
-    private fun handleIncomingPacket(packet: JSONObject) {
-        meshRouter.receivePacket(packet)
-    }
+    // ---------------------------------------------------------------------
+    // Sending side
+    // ---------------------------------------------------------------------
 
-    private fun processLocalPacket(packet: JSONObject) {
-        Log.d(TAG, "[ZUNGA][TCP] Message received")
-        try {
-            when (packet.getString("type")) {
-                "CHAT" -> {
-                    val msgId = packet.getString("msgId")
-                    val senderId = packet.getString("senderId")
-                    val senderName = packet.getString("senderName")
-                    val receiverId = packet.getString("receiverId")
-                    val contentEncoded = packet.getString("content")
-                    val isGrp = packet.getBoolean("isGroup")
-                    val grpId = if (packet.has("groupId")) packet.getString("groupId") else null
-                    val msgType = packet.getString("messageType")
-                    val timestamp = packet.getLong("timestamp")
-                    val ttl = packet.getInt("ttl")
-                    val hopCount = packet.getInt("hopCount")
-                    val routePath = packet.getString("routePath")
-
-                    // Security & Decryption parsing
-                    val signature = if (packet.has("signature")) packet.getString("signature") else null
-                    val senderPublicKeyStr = if (packet.has("senderPublicKey")) packet.getString("senderPublicKey") else null
-                    val isEncrypted = packet.optBoolean("isEncrypted", false)
-                    val encryptedAESKey = if (packet.has("encryptedAESKey")) packet.getString("encryptedAESKey") else null
-                    val iv = if (packet.has("iv")) packet.getString("iv") else null
-
-                    var decryptedContent = contentEncoded
-                    var isSignatureValid = true
-
-                    if (isEncrypted && encryptedAESKey != null && iv != null && signature != null && senderPublicKeyStr != null) {
-                        // 1. Validar assinatura RSA on the ciphertext content
-                        isSignatureValid = ZungaCryptography.verify(contentEncoded, signature, senderPublicKeyStr)
-                        if (isSignatureValid) {
-                            try {
-                                // 2. Descriptografar chave AES usando chave privada do receptor
-                                val secretKey = ZungaCryptography.decryptKeyRSA(encryptedAESKey, keyPair.private)
-                                
-                                // 3. Descriptografar conteúdo usando AES e o IV explicitado
-                                decryptedContent = ZungaCryptography.decryptAESWithIv(contentEncoded, iv, secretKey)
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Erro ao descriptografar dados da mensagem", e)
-                                decryptedContent = "[Erro de Descriptografia: chave ou dados inválidos]"
-                            }
-                        } else {
-                            Log.e(TAG, "Assinatura inválida na mensagem cifrada de $senderName")
-                            decryptedContent = "[Erro: Assinatura digital inválida]"
-                        }
-                    } else if (signature != null && senderPublicKeyStr != null) {
-                        // Compatibility verification for unencrypted signed packets
-                        isSignatureValid = ZungaCryptography.verify(contentEncoded, signature, senderPublicKeyStr)
-                        if (!isSignatureValid) {
-                            decryptedContent = "[Erro: Assinatura digital de texto simples inválida]"
-                        }
-                    }
-
-                    val message = MessageEntity(
-                        id = msgId,
-                        senderId = senderId,
-                        senderName = senderName,
-                        receiverId = receiverId,
-                        isGroup = isGrp,
-                        groupId = grpId,
-                        content = decryptedContent,
-                        messageType = msgType,
-                        timestamp = timestamp,
-                        status = "DELIVERED",
-                        ttl = ttl,
-                        hopCount = hopCount,
-                        routePath = routePath + if (routePath.isEmpty()) myNodeId.take(4) else ",${myNodeId.take(4)}"
-                    )
-
-                    onMessageReceivedListener?.invoke(message)
-                }
-                "CALL" -> {
-                    val signal = packet.getString("signal") // "RINGING", "ACCEPTED", "HANGUP"
-                    val senderId = packet.getString("senderId")
-                    val senderName = packet.getString("senderName")
-                    Log.d(TAG, "Received CALL signal $signal from $senderName (ID: $senderId)")
-                    onCallSignalReceivedListener?.invoke(senderId, senderName, signal)
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error processing local packet", e)
-        }
-    }
-
-    private fun transmitRawPacket(packet: JSONObject, nextHopId: String) {
-        scope.launch(Dispatchers.IO) {
-            var peer = _realPeers.value.find { it.id == nextHopId }
-            if (peer == null || peer.ipAddress == null) {
-                // Fallback para encontrar vizinho P2P direto ativo com IP resolvido
-                peer = _realPeers.value.find { it.isDirectNeighbor && it.ipAddress != null && it.connectionType == "WIFI_DIRECT" }
-            }
-            if (peer != null && peer.isDirectNeighbor && peer.ipAddress != null) {
-                try {
-                    Log.d(TAG, "[ZUNGA][TCP] Connecting to ${peer.ipAddress}:${peer.port ?: DEFAULT_PORT}")
-                    val socket = Socket(peer.ipAddress, peer.port ?: DEFAULT_PORT)
-                    val writer = PrintWriter(socket.outputStream, true)
-                    writer.println(packet.toString())
-                    socket.close()
-                    Log.d(TAG, "[ZUNGA][TCP] Message sent para ${peer.name} (${peer.ipAddress})")
-                } catch (e: Exception) {
-                    Log.e(TAG, "[ZUNGA][TCP] Falha ao enviar pacote via socket para $nextHopId", e)
-                }
-            } else {
-                Log.e(TAG, "[Network] Próximo salto $nextHopId não é um vizinho direto ativo ou IP está nulo.")
-            }
-        }
-    }
-
-    /**
-     * Connect to discovered neighbor with socket timeout, retry loop and proper cleanup
-     */
-    private fun connectToNeighbor(ip: String, port: Int, nameTag: String) {
-        scope.launch(Dispatchers.IO) {
-            var connected = false
-            val maxAttempts = 5
-            for (attempt in 1..maxAttempts) {
-                var socket: Socket? = null
-                try {
-                    Log.d(TAG, "[WIFI_DIRECT] Tentando conexão TCP ao peer $ip:$port ($nameTag) - tentativa $attempt/$maxAttempts...")
-                    socket = Socket()
-                    socket.connect(java.net.InetSocketAddress(ip, port), 5000)
-                    val writer = PrintWriter(socket.outputStream, true)
-                    val reader = BufferedReader(InputStreamReader(socket.inputStream))
-
-                    // Exchange handshake
-                    val line = reader.readLine()
-                    if (line != null) {
-                        val handshakeIn = JSONObject(line)
-                        if (handshakeIn.getString("type") == "HANDSHAKE") {
-                            val peerId = handshakeIn.getString("nodeId")
-                            val peerName = handshakeIn.getString("name")
-                            val peerLoc = handshakeIn.getString("location")
-                            val peerModel = handshakeIn.getString("deviceModel")
-                            val peerPublicKey = handshakeIn.optString("publicKey")
-
-                            if (peerPublicKey.isNotEmpty()) {
-                                peerPublicKeys[peerId] = peerPublicKey
-                            }
-
-                            val isP2pIp = ip.startsWith("192.168.49.")
-                            val finalConnectionType = if (isP2pIp) "WIFI_DIRECT" else "WIFI_LOCAL"
-
-                            val updatedPeer = PeerEntity(
-                                id = peerId,
-                                name = peerName,
-                                deviceModel = peerModel,
-                                location = peerLoc,
-                                isDirectNeighbor = true,
-                                connectionType = finalConnectionType,
-                                ipAddress = ip,
-                                port = port
-                            )
-
-                            // Add peer: consolidate temporary p2p/MAC entries into real UUID peer
-                            val updatedList = _realPeers.value.toMutableList().apply {
-                                removeAll { it.id == peerId || it.id.startsWith("p2p-") || (it.ipAddress != null && it.ipAddress == ip) }
-                                add(updatedPeer)
-                            }
-                            _realPeers.value = updatedList
-                            database.peerDao().insertPeer(updatedPeer)
-
-                            // Update direct route in routing table
-                            meshRouter.updateRoute(
-                                com.example.data.database.RouteTable(
-                                    destinationNodeId = peerId,
-                                    nextHopNodeId = peerId,
-                                    hopCount = 1,
-                                    lastSeen = System.currentTimeMillis(),
-                                    connectionType = finalConnectionType
-                                )
-                            )
-
-                            // Reply handshake
-                            val handshakeOut = JSONObject().apply {
-                                put("type", "HANDSHAKE")
-                                put("nodeId", myNodeId)
-                                put("name", myNodeName)
-                                put("location", myLocation)
-                                put("deviceModel", Build.MODEL)
-                                put("publicKey", myPublicKeyString)
-                            }
-                            writer.println(handshakeOut.toString())
-                            Log.d(TAG, "[WIFI_DIRECT] Handshake TCP concluído com sucesso com $peerName ($ip:$port)")
-                            connected = true
-                            break
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "[WIFI_DIRECT] Tentativa $attempt/$maxAttempts de conexão TCP ao IP $ip falhou: ${e.message}")
-                } finally {
-                    try {
-                        socket?.close()
-                    } catch (_: Exception) {}
-                }
-
-                if (!connected && attempt < maxAttempts) {
-                    delay(1500)
-                }
-            }
-        }
-    }
-
-    private fun removePeerByName(nsdName: String) {
-        // Simply marks peer offline
-        val sub = nsdName.takeLast(8)
-        val filtered = _realPeers.value.map {
-            if (it.id.endsWith(sub)) {
-                it.copy(isDirectNeighbor = false)
-            } else {
-                it
-            }
-        }
-        _realPeers.value = filtered
-    }
-
-    /**
-     * Sends message over the dynamic mesh network (multi-hop routing)
-     */
-    fun sendMessage(messageContent: String, recipientId: String, isGroupChat: Boolean = false, groupId: String? = null): MessageEntity {
-        val uniqueMsgId = UUID.randomUUID().toString()
-
+    fun enqueueMessage(
+        content: String,
+        recipientId: String,
+        isGroupChat: Boolean = false,
+        groupId: String? = null,
+        groupName: String? = null
+    ): MessageEntity {
+        val now = System.currentTimeMillis()
+        val messageId = UUID.randomUUID().toString()
+        val destination = if (isGroupChat) groupId ?: recipientId else recipientId
         val message = MessageEntity(
-            id = uniqueMsgId,
+            id = messageId,
             senderId = myNodeId,
-            senderName = myNodeName,
-            receiverId = if (isGroupChat) groupId!! else recipientId,
+            senderName = identityStore.nodeName,
+            receiverId = destination,
             isGroup = isGroupChat,
-            groupId = groupId,
-            content = messageContent,
+            groupId = if (isGroupChat) destination else null,
+            content = content,
             messageType = "TEXT",
-            timestamp = System.currentTimeMillis(),
-            status = "SENT",
-            ttl = 5,
-            hopCount = 1,
-            routePath = myNodeId.take(4)
+            timestamp = now,
+            status = "PENDING",
+            ttl = MeshPacket.DEFAULT_TTL,
+            hopCount = 0,
+            routePath = myNodeId
         )
-
-        scope.launch(Dispatchers.IO) {
-            try {
-                // Transmit out over dedicated Bluetooth Mesh transport
-                bluetoothMeshTransport.sendLocalPacket(messageContent, recipientId)
-            } catch (e: Exception) {
-                Log.e(TAG, "[BluetoothMesh] Error sending message via Bluetooth Mesh", e)
-            }
-        }
-
+        pendingOutgoing[messageId] = PendingOutgoing(
+            messageId = messageId,
+            content = content,
+            recipientId = destination,
+            isGroup = isGroupChat,
+            groupId = if (isGroupChat) destination else null,
+            groupName = groupName,
+            timestamp = now
+        )
         return message
     }
 
-    private fun groupId2String(id: String?): String {
-        return id ?: ""
+    fun dispatchMessage(messageId: String) {
+        if (_networkingActive.value) startTicker()
+        scope.launch(Dispatchers.Default) { attemptSend(messageId, force = true) }
     }
 
-    /**
-     * Send real telephony/voice signaling events over the ad-hoc P2P socket
-     */
-    fun sendCallSignaling(recipientId: String, signal: String, peerName: String) {
-        scope.launch(Dispatchers.IO) {
-            val peer = _realPeers.value.find { it.id == recipientId }
-            if (peer != null && peer.isDirectNeighbor && peer.ipAddress != null) {
-                try {
-                    val socket = Socket(peer.ipAddress, peer.port ?: DEFAULT_PORT)
-                    val writer = PrintWriter(socket.outputStream, true)
-                    val packet = JSONObject().apply {
-                        put("type", "CALL")
-                        put("signal", signal) // "RINGING", "ACCEPTED", "HANGUP"
-                        put("senderId", myNodeId)
-                        put("senderName", myNodeName)
-                        put("receiverId", recipientId)
-                        put("timestamp", System.currentTimeMillis())
-                    }
-                    writer.println(packet.toString())
-                    socket.close()
-                    Log.d(TAG, "Successfully sent CALL signal '$signal' to $peerName")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to send CALL signal '$signal' direct over socket to $peerName", e)
-                }
-            } else {
-                Log.w(TAG, "Cannot send CALL signal '$signal': Peer $recipientId is not found, not direct or has no resolved IP")
-            }
-        }
-    }
+    private fun attemptSend(messageId: String, force: Boolean = false) {
+        val pending = pendingOutgoing[messageId] ?: return
+        val now = System.currentTimeMillis()
+        if (!force && now - (lastAttemptAt[messageId] ?: 0L) < RETRY_INTERVAL_MS) return
+        lastAttemptAt[messageId] = now
 
-    /**
-     * Prepopulates our interactive simulation environment with standard Angola P2P nodes
-     */
-    private fun setupSimulatorNodes() {
-        val list = listOf(
-            PeerEntity(
-                id = "sim-peer-1",
-                name = "Mateus de Moçâmedes",
-                deviceModel = "Tecno Pop 7",
-                location = "Bairro Facim, Moçâmedes",
-                isDirectNeighbor = true,
-                connectionType = "WIFI_DIRECT",
-                lastSeen = System.currentTimeMillis() - 10000
-            ),
-            PeerEntity(
-                id = "sim-peer-2",
-                name = "Kelson - Praia Amélia",
-                deviceModel = "Infinix Hot 30i",
-                location = "Praia Amélia, Moçâmedes",
-                isDirectNeighbor = true,
-                connectionType = "BLUETOOTH",
-                lastSeen = System.currentTimeMillis() - 50000
-            ),
-            PeerEntity(
-                id = "sim-peer-3",
-                name = "Ginga - Forte S. Fernando",
-                deviceModel = "Samsung Galaxy A04",
-                location = "Forte de S. Fernando, Moçâmedes",
-                isDirectNeighbor = false, // Must multi-hop through Mateus
-                connectionType = "WIFI_LOCAL",
-                lastSeen = System.currentTimeMillis() - 120000
-            ),
-            PeerEntity(
-                id = "sim-peer-4",
-                name = "Rede Torre do Tombo Router",
-                deviceModel = "Xiaomi Redmi 12C",
-                location = "Torre do Tombo, Moçâmedes",
-                isDirectNeighbor = false, // Multi-hop routing
-                connectionType = "WIFI_LOCAL",
-                lastSeen = System.currentTimeMillis() - 80000
-            ),
-            PeerEntity(
-                id = "sim-peer-5",
-                name = "Zinga Namibe Hub",
-                deviceModel = "Oppo A17",
-                location = "Aeroporto, Moçâmedes",
-                isDirectNeighbor = false,
-                connectionType = "WIFI_LOCAL",
-                lastSeen = System.currentTimeMillis() - 300000
+        if (pending.isGroup) {
+            val groupId = pending.groupId ?: pending.recipientId
+            val unsigned = MeshPacket(
+                type = MeshPacketType.DATA,
+                id = messageId,
+                sourceId = myNodeId,
+                senderName = identityStore.nodeName,
+                destinationId = groupId,
+                isGroup = true,
+                groupId = groupId,
+                groupName = pending.groupName,
+                payloadType = "TEXT",
+                payload = pending.content,
+                timestamp = pending.timestamp,
+                ttl = MeshPacket.DEFAULT_TTL,
+                hopCount = 0,
+                routePath = listOf(myNodeId),
+                visitedNodes = listOf(myNodeId),
+                encryption = MeshPacket.ENCRYPTION_NONE,
+                senderPublicKey = myPublicKeyString
             )
+            val signed = signPacket(unsigned)
+            deduplicator.markSeen(messageId)
+            val sent = if (_networkingActive.value) transport.sendToAll(MeshPacketCodec.encode(signed)) else 0
+            if (sent > 0) {
+                pendingOutgoing.remove(messageId)
+                onMessageStateChangedListener?.invoke(messageId, "SENT")
+            }
+            return
+        }
+
+        val recipientPublicKey = peerKeyStore.get(pending.recipientId) ?: return
+        val packet = pendingPackets[messageId] ?: run {
+            val encrypted = MeshCrypto.encrypt(pending.content, recipientPublicKey)
+            val unsigned = MeshPacket(
+                type = MeshPacketType.DATA,
+                id = messageId,
+                sourceId = myNodeId,
+                senderName = identityStore.nodeName,
+                destinationId = pending.recipientId,
+                isGroup = false,
+                payloadType = "TEXT",
+                payload = encrypted.ciphertextBase64,
+                timestamp = pending.timestamp,
+                ttl = MeshPacket.DEFAULT_TTL,
+                hopCount = 0,
+                routePath = listOf(myNodeId),
+                visitedNodes = listOf(myNodeId),
+                encryption = MeshPacket.ENCRYPTION_ECDH_AESGCM,
+                nonce = encrypted.nonceBase64,
+                ephemeralPublicKey = encrypted.ephemeralPublicKeyBase64,
+                senderPublicKey = myPublicKeyString
+            )
+            signPacket(unsigned).also { pendingPackets[messageId] = it }
+        }
+        deduplicator.markSeen(messageId)
+        val sent = if (_networkingActive.value) transport.sendToAll(MeshPacketCodec.encode(packet)) else 0
+        if (sent > 0) {
+            onMessageStateChangedListener?.invoke(messageId, "SENT")
+        }
+    }
+
+    private fun signPacket(packet: MeshPacket): MeshPacket =
+        packet.copy(signature = identityStore.sign(packet.immutableSignableString()))
+
+    // ---------------------------------------------------------------------
+    // Receiving / routing side
+    // ---------------------------------------------------------------------
+
+    private fun handleIncomingLine(fromPeerId: String, payload: String) {
+        val packet = MeshPacketCodec.decode(payload)
+        if (packet == null) {
+            Log.w(tag, "Pacote inválido recebido de $fromPeerId")
+            return
+        }
+        scope.launch(Dispatchers.Default) { processPacket(fromPeerId, packet) }
+    }
+
+    private fun processPacket(fromPeerId: String, packet: MeshPacket) {
+        if (packet.sourceId == myNodeId) return
+        if (packet.senderPublicKey.isBlank() || packet.signature.isBlank()) {
+            Log.w(tag, "Pacote sem remetente/assinatura; a descartar")
+            return
+        }
+        if (!MeshCrypto.verify(packet.immutableSignableString(), packet.signature, packet.senderPublicKey)) {
+            Log.e(tag, "Assinatura inválida em pacote de ${packet.sourceId}; a descartar")
+            return
+        }
+        val hadKey = peerKeyStore.get(packet.sourceId) != null
+        if (!peerKeyStore.register(packet.sourceId, packet.senderPublicKey)) {
+            Log.e(tag, "Chave pública de ${packet.sourceId} mudou; a descartar pacote")
+            return
+        }
+        if (!hadKey) {
+            // A new identity key may unlock messages that were waiting for it.
+            scope.launch(Dispatchers.Default) {
+                pendingOutgoing.keys.toList().forEach { id -> attemptSend(id, force = true) }
+            }
+        }
+        if (!deduplicator.markSeen(packet.id)) {
+            // If a sender retries because the ACK was lost, answer it again.
+            if (packet.type == MeshPacketType.DATA && !packet.isGroup && packet.destinationId == myNodeId) {
+                sendAck(packet)
+            }
+            return
+        }
+        if (packet.visitedNodes.contains(myNodeId)) {
+            Log.d(tag, "Loops evitado: ${myNodeId.take(8)} já consta em visitedNodes")
+            return
+        }
+        if (packet.ttl <= 0) {
+            Log.d(tag, "TTL esgotado para ${packet.id.take(8)}; a descartar")
+            return
+        }
+
+        val isForMe = !packet.isGroup && packet.destinationId == myNodeId
+        when (packet.type) {
+            MeshPacketType.PRESENCE -> {
+                // Presence packets distribute public keys across the mesh so
+                // multi-hop senders can encrypt to nodes they are not linked to.
+                forwardPacket(packet, fromPeerId)
+            }
+            MeshPacketType.ACK -> {
+                if (isForMe) {
+                    handleAck(packet)
+                } else {
+                    forwardPacket(packet, fromPeerId)
+                }
+            }
+            MeshPacketType.DATA -> {
+                when {
+                    isForMe -> {
+                        if (handleDirectData(packet)) {
+                            sendAck(packet)
+                        }
+                    }
+                    packet.isGroup -> {
+                        handleGroupData(packet)
+                        forwardPacket(packet, fromPeerId)
+                    }
+                    else -> forwardPacket(packet, fromPeerId)
+                }
+            }
+        }
+    }
+
+    private fun handleDirectData(packet: MeshPacket): Boolean {
+        if (packet.encryption != MeshPacket.ENCRYPTION_ECDH_AESGCM) {
+            Log.w(tag, "Mensagem direta sem cifra v1; a descartar")
+            return false
+        }
+        val plaintext = try {
+            identityStore.decrypt(
+                MeshCrypto.EncryptedPayload(
+                    ciphertextBase64 = packet.payload,
+                    nonceBase64 = packet.nonce,
+                    ephemeralPublicKeyBase64 = packet.ephemeralPublicKey
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(tag, "Falha ao decifrar mensagem direta de ${packet.sourceId}", e)
+            return false
+        }
+        val message = MessageEntity(
+            id = packet.id,
+            senderId = packet.sourceId,
+            senderName = packet.senderName,
+            receiverId = myNodeId,
+            isGroup = false,
+            groupId = null,
+            content = plaintext,
+            messageType = packet.payloadType,
+            timestamp = packet.timestamp,
+            status = "DELIVERED",
+            ttl = packet.ttl,
+            hopCount = packet.hopCount,
+            routePath = (packet.routePath + myNodeId).joinToString(",")
         )
-        _simulatedPeers.value = list
+        onMessageReceivedListener?.invoke(message)
+        return true
     }
 
-    // --- Private bluetooth hardware/BLE implementation helpers ---
-
-    private fun startBleAdvertising() {
-        val adapter = bluetoothAdapter ?: return
-        if (!adapter.isEnabled) return
-        val advertiser = adapter.bluetoothLeAdvertiser ?: return
-
-        val settings = android.bluetooth.le.AdvertiseSettings.Builder()
-            .setAdvertiseMode(android.bluetooth.le.AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(android.bluetooth.le.AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-            .setConnectable(true)
-            .build()
-
-        val data = android.bluetooth.le.AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
-            .addServiceUuid(android.os.ParcelUuid(UUID.fromString("0000fe9f-0000-1000-8000-00805f9b34fb")))
-            .build()
-
-        val callback = object : android.bluetooth.le.AdvertiseCallback() {
-            override fun onStartSuccess(settingsInEffect: android.bluetooth.le.AdvertiseSettings) {
-                Log.d(TAG, "BLE advertising started successfully")
-            }
-            override fun onStartFailure(errorCode: Int) {
-                Log.e(TAG, "BLE advertising failed: $errorCode")
-                // Fallback option: if advertisement fails due to packet limit constraints on some models, retry without device name
-                if (errorCode == android.bluetooth.le.AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE) {
-                    Log.w(TAG, "BLE packet too large, retrying advertise without device name...")
-                    try {
-                        val fallbackData = android.bluetooth.le.AdvertiseData.Builder()
-                            .setIncludeDeviceName(false)
-                            .addServiceUuid(android.os.ParcelUuid(UUID.fromString("0000fe9f-0000-1000-8000-00805f9b34fb")))
-                            .build()
-                        advertiser.startAdvertising(settings, fallbackData, this)
-                    } catch (e: SecurityException) {
-                        Log.e(TAG, "SecurityException during BLE retry", e)
-                    }
-                }
-            }
-        }
-        advertiseCallback = callback
-        try {
-            advertiser.startAdvertising(settings, data, callback)
-        } catch (e: SecurityException) {
-            Log.e(TAG, "BLE advertise security permission missing", e)
-        }
-    }
-
-    private fun startBleScanning() {
-        val adapter = bluetoothAdapter ?: return
-        if (!adapter.isEnabled) return
-        val scanner = adapter.bluetoothLeScanner ?: return
-
-        val settings = android.bluetooth.le.ScanSettings.Builder()
-            .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-
-        val callback = object : android.bluetooth.le.ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: android.bluetooth.le.ScanResult) {
-                val device = result.device
-                val scanRecord = result.scanRecord ?: return
-                
-                // Inspect search triggers: service UUID or "Zunga" contained inside name string
-                val serviceUuids = scanRecord.serviceUuids ?: emptyList()
-                val targetUuid = android.os.ParcelUuid(UUID.fromString("0000fe9f-0000-1000-8000-00805f9b34fb"))
-                val hasZungaUuid = serviceUuids.contains(targetUuid)
-                
-                var devName = ""
-                try {
-                    devName = scanRecord.deviceName ?: device.name ?: ""
-                } catch (e: SecurityException) {}
-                
-                val hasZungaName = devName.contains("Zunga", ignoreCase = true)
-
-                if (hasZungaUuid || hasZungaName) {
-                    val finalName = if (devName.isNotEmpty()) devName else "Zunga Node"
-                    val rssi = result.rssi
-                    Log.d(TAG, "Discovered Zunga BLE Node: $finalName, RSSI: $rssi, Address: ${device.address}")
-
-                    val blePeer = PeerEntity(
-                        id = "ble-${device.address}",
-                        name = finalName,
-                        deviceModel = "BLE Node (RSSI: $rssi dBm)",
-                        location = "Conexão de Rádio BLE",
-                        isDirectNeighbor = true,
-                        connectionType = "BLUETOOTH"
+    private fun handleGroupData(packet: MeshPacket) {
+        val groupId = packet.groupId ?: packet.destinationId
+        val groupName = packet.groupName?.takeIf { it.isNotBlank() } ?: "Canal ${groupId.take(8)}"
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                if (database.groupDao().getGroupById(groupId) == null) {
+                    database.groupDao().insertGroup(
+                        GroupEntity(
+                            id = groupId,
+                            name = groupName,
+                            creatorId = packet.sourceId,
+                            membersCount = 1
+                        )
                     )
+                }
+            }.onFailure { Log.w(tag, "Erro ao registar grupo recebido", it) }
+        }
+        val message = MessageEntity(
+            id = packet.id,
+            senderId = packet.sourceId,
+            senderName = packet.senderName,
+            receiverId = groupId,
+            isGroup = true,
+            groupId = groupId,
+            content = packet.payload,
+            messageType = packet.payloadType,
+            timestamp = packet.timestamp,
+            status = "DELIVERED",
+            ttl = packet.ttl,
+            hopCount = packet.hopCount,
+            routePath = (packet.routePath + myNodeId).joinToString(",")
+        )
+        onMessageReceivedListener?.invoke(message)
+    }
 
-                    val updatedList = _realPeers.value.toMutableList().apply {
-                        removeAll { it.id == blePeer.id }
-                        add(blePeer)
+    private fun handleAck(packet: MeshPacket) {
+        val ackFor = packet.ackForId
+        if (ackFor.isBlank()) return
+        pendingOutgoing.remove(ackFor)
+        pendingPackets.remove(ackFor)
+        relayStore.remove(ackFor)
+        onMessageDeliveredListener?.invoke(ackFor)
+    }
+
+    private fun sendAck(original: MeshPacket) {
+        val ackId = UUID.randomUUID().toString()
+        val unsigned = MeshPacket(
+            type = MeshPacketType.ACK,
+            id = ackId,
+            sourceId = myNodeId,
+            senderName = identityStore.nodeName,
+            destinationId = original.sourceId,
+            isGroup = false,
+            payload = "",
+            timestamp = System.currentTimeMillis(),
+            ttl = MeshPacket.DEFAULT_TTL,
+            hopCount = 0,
+            routePath = listOf(myNodeId),
+            visitedNodes = listOf(myNodeId),
+            ackForId = original.id,
+            encryption = MeshPacket.ENCRYPTION_NONE,
+            senderPublicKey = myPublicKeyString
+        )
+        val signed = signPacket(unsigned)
+        deduplicator.markSeen(ackId)
+        transport.sendToAll(MeshPacketCodec.encode(signed))
+    }
+
+    private fun forwardPacket(packet: MeshPacket, fromPeerId: String) {
+        if (packet.ttl <= 1) return
+        val forwarded = packet.bumpForForward(myNodeId)
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            relayStore[packet.id] = RelayEntry(
+                packet = forwarded,
+                expiresAt = now + RELAY_TTL_MS,
+                lastSentAt = now
+            )
+        }
+        val sent = transport.sendToAll(
+            MeshPacketCodec.encode(forwarded),
+            excludePeerIds = setOf(fromPeerId)
+        )
+        Log.d(tag, "Pacote ${packet.id.take(8)} reencaminhado para $sent vizinho(s)")
+    }
+
+    // ---------------------------------------------------------------------
+    // Peer lifecycle
+    // ---------------------------------------------------------------------
+
+    private fun handlePeerConnected(peer: TransportPeer) {
+        if (!peerKeyStore.register(peer.nodeId, peer.publicKey)) {
+            Log.e(tag, "Chave pública de ${peer.nodeId} mudou; a rejeitar ligação")
+            transport.disconnect(peer.nodeId)
+            return
+        }
+        val entity = PeerEntity(
+            id = peer.nodeId,
+            name = peer.name,
+            deviceModel = peer.deviceModel,
+            location = peer.location,
+            lastSeen = System.currentTimeMillis(),
+            isDirectNeighbor = true,
+            connectionType = "BLUETOOTH"
+        )
+        _realPeers.value = _realPeers.value.filterNot { it.id == peer.nodeId } + entity
+        scope.launch(Dispatchers.IO) {
+            runCatching { database.peerDao().insertPeer(entity) }
+            pendingOutgoing.keys.toList().forEach { id ->
+                attemptSend(id, force = true)
+            }
+        }
+        broadcastPresence()
+        Log.d(tag, "Peer ligado: ${peer.name} (${peer.nodeId.take(8)})")
+    }
+
+    private fun handlePeerDisconnected(nodeId: String) {
+        _realPeers.value = _realPeers.value.filterNot { it.id == nodeId }
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                database.peerDao().updateNeighborStatus(nodeId, false, System.currentTimeMillis(), null, null)
+            }
+        }
+        Log.d(tag, "Peer desligado: ${nodeId.take(8)}")
+    }
+
+    // ---------------------------------------------------------------------
+    // Retry / relay ticker and persistence
+    // ---------------------------------------------------------------------
+
+    private fun startTicker() {
+        retryJob?.cancel()
+        retryJob = scope.launch(Dispatchers.Default) {
+            while (isActive && _networkingActive.value) {
+                delay(TICK_MS)
+                if (!_networkingActive.value) break
+                val now = System.currentTimeMillis()
+
+                pendingOutgoing.keys.toList().forEach { id ->
+                    attemptSend(id, force = false)
+                }
+
+                relayStore.entries.toList().forEach { (id, entry) ->
+                    if (now >= entry.expiresAt) {
+                        relayStore.remove(id)
+                    } else if (now - entry.lastSentAt >= RELAY_RESEND_MS) {
+                        val sent = if (_networkingActive.value) {
+                            transport.sendToAll(MeshPacketCodec.encode(entry.packet))
+                        } else {
+                            0
+                        }
+                        if (sent > 0) entry.lastSentAt = now
                     }
-                    _realPeers.value = updatedList
+                }
+                deduplicator.prune(now)
+
+                if (now - lastPresenceAt >= PRESENCE_INTERVAL_MS) {
+                    broadcastPresence()
                 }
             }
+        }
+    }
 
-            override fun onScanFailed(errorCode: Int) {
-                Log.e(TAG, "BLE Scan failed: $errorCode")
+    private var lastPresenceAt = 0L
+
+    private fun broadcastPresence() {
+        if (!_networkingActive.value) return
+        lastPresenceAt = System.currentTimeMillis()
+        val unsigned = MeshPacket(
+            type = MeshPacketType.PRESENCE,
+            sourceId = myNodeId,
+            senderName = identityStore.nodeName,
+            destinationId = "*",
+            payloadType = "PRESENCE",
+            payload = "",
+            timestamp = System.currentTimeMillis(),
+            ttl = MeshPacket.DEFAULT_TTL,
+            hopCount = 0,
+            routePath = listOf(myNodeId),
+            visitedNodes = listOf(myNodeId),
+            encryption = MeshPacket.ENCRYPTION_NONE,
+            senderPublicKey = myPublicKeyString
+        )
+        val signed = signPacket(unsigned)
+        deduplicator.markSeen(signed.id)
+        transport.sendToAll(MeshPacketCodec.encode(signed))
+    }
+
+    private fun loadPendingFromDatabase() {
+        scope.launch(Dispatchers.IO) {
+            val messages = runCatching {
+                database.messageDao().getPendingOfflineMessages()
+            }.getOrElse {
+                Log.w(tag, "Erro ao carregar mensagens pendentes", it)
+                emptyList()
+            }
+            messages.filter { it.senderId == myNodeId && !it.isGroup }.forEach { entity ->
+                pendingOutgoing.putIfAbsent(
+                    entity.id,
+                    PendingOutgoing(
+                        messageId = entity.id,
+                        content = entity.content,
+                        recipientId = entity.receiverId,
+                        isGroup = false,
+                        groupId = null,
+                        groupName = null,
+                        timestamp = entity.timestamp
+                    )
+                )
             }
         }
-        scanCallback = callback
-        try {
-            // Scan without strict filter list for maximum OEM hardware capability, filter manually in onScanResult
-            scanner.startScan(null, settings, callback)
-        } catch (e: SecurityException) {
-            Log.e(TAG, "BLE Scan security permission missing", e)
-        }
+    }
+
+    companion object {
+        private const val TICK_MS = 8_000L
+        private const val RETRY_INTERVAL_MS = 10_000L
+        private const val RELAY_RESEND_MS = 10_000L
+        private const val RELAY_TTL_MS = 5 * 60 * 1000L
+        private const val PRESENCE_INTERVAL_MS = 30_000L
     }
 }
