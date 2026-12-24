@@ -1,9 +1,9 @@
 # Rede Zunga
 
 Rede mesh offline-first para mensagens de texto entre telemóveis Android próximos,
-sem internet nem servidores centrais. A v1 usa **Bluetooth** (BLE para descoberta +
-RFCOMM para dados), **multi-hop com TTL**, **store-and-forward**, **ACK fim-a-fim**
-e **E2EE** nas conversas diretas.
+sem internet nem servidores centrais. A v1 usa **Bluetooth Low Energy** (anúncio/scan
+para descoberta + GATT para dados, sem emparelhamento), **multi-hop com TTL**,
+**store-and-forward**, **ACK fim-a-fim** e **E2EE** nas conversas diretas.
 
 ## Âmbito da v1
 
@@ -34,7 +34,7 @@ Fluxo de envio: UI → ViewModel → `ZungaRepository.sendChatMessage()` →
 `ZungaMeshEngine.enqueueMessage()` → Room (status `PENDING`) →
 `dispatchMessage()` → cifra/assina → `BluetoothMeshTransport.sendToAll()`.
 
-Fluxo de recepção: RFCOMM → `BluetoothMeshTransport` → `ZungaMeshEngine` valida
+Fluxo de recepção: GATT → `BluetoothMeshTransport` → `ZungaMeshEngine` valida
 assinatura/TOFU, deduplica, entrega localmente (decifra E2EE) e responde com ACK;
 pacotes para outros nós são reencaminhados com TTL decrementado e guardados em
 cache de relay temporário.
@@ -48,6 +48,10 @@ cache de relay temporário.
 - Chaves públicas dos vizinhos fixadas no primeiro contacto (TOFU); uma mudança
   de chave é rejeitada.
 - `ttl` inicial 5; deduplicação limitada (2048 IDs, 15 minutos).
+- Transporte BLE GATT: cada nó corre servidor GATT (periférico) e cliente GATT
+  (central). O cliente escreve fragmentos na característica do peer e o servidor
+  responde por notificações; o MTU é pedido a 512 bytes e o framing usa linhas
+  JSON terminadas em `\n`.
 - Pacotes `PRESENCE` assinados distribuem chaves públicas pelos vizinhos, para
   que um remetente consiga cifrar para destinos multi-hop que ainda não ligou
   directamente; as mensagens ficam pendentes até a chave do destino chegar.
