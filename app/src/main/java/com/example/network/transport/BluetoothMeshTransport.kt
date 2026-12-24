@@ -31,6 +31,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -75,6 +76,7 @@ class BluetoothMeshTransport(
         var peerLocation: String = ""
         var peerPublicKey: String = ""
         var handshakeComplete: Boolean = false
+        var remoteHandshakeReceived: Boolean = false
         var closed: Boolean = false
         var mtu: Int = DEFAULT_MTU
         var discoveryStarted: Boolean = false
@@ -88,6 +90,12 @@ class BluetoothMeshTransport(
 
     private val bluetoothManager: BluetoothManager? by lazy {
         context.applicationContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+    }
+
+    private val localInitiatorKey: ByteArray by lazy {
+        MessageDigest.getInstance("SHA-256")
+            .digest(myNodeIdProvider().toByteArray(Charsets.UTF_8))
+            .copyOf(INITIATOR_KEY_BYTES)
     }
 
     private val lock = Any()
@@ -380,13 +388,12 @@ class BluetoothMeshTransport(
             .setConnectable(true)
             .build()
 
-        // Advertise only our private service UUID in the primary packet; put the
-        // device name in the scan response so the 31-byte advertisement fits.
+        // Primary packet: private service UUID (128-bit) + 4-byte initiator key
+        // in manufacturer data. This fits the 31-byte legacy advertisement and
+        // gives both sides a deterministic rule for who opens the GATT link.
         val data = AdvertiseData.Builder()
             .addServiceUuid(ParcelUuid(serviceUuid))
-            .build()
-        val scanResponse = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
+            .addManufacturerData(MANUFACTURER_ID, localInitiatorKey)
             .build()
 
         val callback = object : AdvertiseCallback() {
@@ -400,7 +407,7 @@ class BluetoothMeshTransport(
         }
         advertiseCallback = callback
         try {
-            advertiser.startAdvertising(settings, data, scanResponse, callback)
+            advertiser.startAdvertising(settings, data, callback)
         } catch (e: SecurityException) {
             Log.w(tag, "Permissão em falta para anunciar por BLE", e)
             advertiseCallback = null
@@ -428,6 +435,11 @@ class BluetoothMeshTransport(
                 val hasServiceUuid = record?.serviceUuids.orEmpty().contains(ParcelUuid(serviceUuid))
                 // Only devices advertising the Rede Zunga service are candidates.
                 if (!hasServiceUuid) return
+                val remoteKey = record?.getManufacturerSpecificData(MANUFACTURER_ID) ?: return
+                if (remoteKey.size < INITIATOR_KEY_BYTES) return
+                // Lower key initiates, higher key waits as GATT server. Both
+                // sides compute the same comparison, so only one link is created.
+                if (!shouldInitiate(remoteKey)) return
 
                 discoveredDevices[device.address] = device
                 connectToDevice(device, device.address)
@@ -457,6 +469,16 @@ class BluetoothMeshTransport(
                 delay(SCAN_PAUSE_MS)
             }
         }
+    }
+
+    private fun shouldInitiate(remoteKey: ByteArray): Boolean {
+        val mine = localInitiatorKey
+        for (index in 0 until INITIATOR_KEY_BYTES) {
+            val a = mine[index].toInt() and 0xFF
+            val b = remoteKey[index].toInt() and 0xFF
+            if (a != b) return a < b
+        }
+        return false
     }
 
     private fun connectToDevice(device: BluetoothDevice, address: String) {
@@ -629,6 +651,7 @@ class BluetoothMeshTransport(
         }
         if (!shouldStart) return
         enqueueFrame(link, handshakeJson())
+        tryFinishHandshake(link)
     }
 
     private fun handshakeJson(): String = JSONObject().apply {
@@ -661,7 +684,7 @@ class BluetoothMeshTransport(
     private fun pumpLink(link: GattLink) {
         if (link.closed) return
         val chunk: ByteArray = synchronized(link) {
-            if (link.closed || link.outInFlight) return
+            if (link.closed || link.outInFlight || !link.localReady) return
             val next = link.outQueue.pollFirst() ?: return
             link.outInFlight = true
             next
@@ -779,17 +802,35 @@ class BluetoothMeshTransport(
             return
         }
 
-        var accepted = false
-        var replaced: GattLink? = null
-        val peer: TransportPeer
-        synchronized(lock) {
+        synchronized(link) {
+            if (link.closed || link.handshakeComplete) return
             link.nodeId = remoteNodeId
             link.peerName = remoteName
             link.peerDeviceModel = handshake.optString("deviceModel", "Bluetooth Mesh Node")
             link.peerLocation = handshake.optString("location", "Alcance Bluetooth")
             link.peerPublicKey = remotePublicKey
-            link.handshakeComplete = true
+            link.remoteHandshakeReceived = true
+        }
+        // Do not complete the handshake until our own handshake frame is queued.
+        tryFinishHandshake(link)
+    }
 
+    private fun tryFinishHandshake(link: GattLink) {
+        val ready = synchronized(link) {
+            if (link.closed || link.handshakeComplete || !link.localReady || !link.remoteHandshakeReceived) {
+                return
+            }
+            link.handshakeComplete = true
+            true
+        }
+        if (!ready) return
+
+        val remoteNodeId = link.nodeId ?: return
+        val remoteName = link.peerName
+        var accepted = false
+        var replaced: GattLink? = null
+        val peer: TransportPeer
+        synchronized(lock) {
             val existing = registeredLinks[remoteNodeId]
             if (existing == null || existing === link) {
                 registeredLinks[remoteNodeId] = link
@@ -808,7 +849,7 @@ class BluetoothMeshTransport(
                 name = remoteName,
                 deviceModel = link.peerDeviceModel,
                 location = link.peerLocation,
-                publicKey = remotePublicKey
+                publicKey = link.peerPublicKey
             )
         }
         if (!accepted) {
@@ -886,5 +927,7 @@ class BluetoothMeshTransport(
         private const val MAX_SEND_RETRIES = 3
         private const val MAX_BUFFER_BYTES = 256 * 1024
         private const val NEWLINE = '\n'.code.toByte()
+        private const val MANUFACTURER_ID = 0xFFFF
+        private const val INITIATOR_KEY_BYTES = 4
     }
 }

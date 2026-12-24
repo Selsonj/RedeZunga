@@ -276,7 +276,7 @@ class ZungaMeshEngine(
     private fun handleIncomingLine(fromPeerId: String, payload: String) {
         val packet = MeshPacketCodec.decode(payload)
         if (packet == null) {
-            Log.w(tag, "Pacote inválido recebido de $fromPeerId")
+            Log.w(tag, "Pacote inválido recebido de $fromPeerId (${payload.length} chars): ${payload.take(160)}")
             return
         }
         scope.launch(Dispatchers.Default) { processPacket(fromPeerId, packet) }

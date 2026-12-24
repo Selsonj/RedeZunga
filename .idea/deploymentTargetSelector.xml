@@ -15,12 +15,12 @@
           <targets>
             <Target type="DEFAULT_BOOT">
               <handle>
-                <DeviceId pluginId="PhysicalDevice" identifier="serial=R38M302ERDL" />
+                <DeviceId pluginId="PhysicalDevice" identifier="serial=R3CT60CDGZE" />
               </handle>
             </Target>
             <Target type="DEFAULT_BOOT">
               <handle>
-                <DeviceId pluginId="PhysicalDevice" identifier="serial=R3CT60CDGZE" />
+                <DeviceId pluginId="PhysicalDevice" identifier="serial=R38M302ERDL" />
               </handle>
             </Target>
           </targets>
