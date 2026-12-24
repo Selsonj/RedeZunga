@@ -62,6 +62,10 @@ cache de relay temporário.
   primeiro plano emite uma notificação local Android (canal "Mensagens") que
   também abre a conversa ao tocar. Não há push/FCM nem servidor.
 - Scan BLE com janelas de 10 s ligado / 15 s em pausa para reduzir bateria.
+- O anúncio BLE usa um UUID de serviço 128-bit próprio
+  (`4be2a1e4-da4e-43cc-8052-036c1876c88d`) em vez de UUIDs atribuídos à Google,
+  evitando que os serviços Nearby/Fast Pair do Android iniciem emparelhamentos
+  indesejados; o scan só aceita dispositivos que anunciem esse UUID.
 - O onboarding é guardado: depois de concluído, a app abre directamente no painel.
 
 ## Build e testes

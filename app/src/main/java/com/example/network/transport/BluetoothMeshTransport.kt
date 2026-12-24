@@ -55,7 +55,10 @@ class BluetoothMeshTransport(
     private val onStateChanged: (String) -> Unit
 ) : MeshTransport {
     private val tag = "BluetoothMesh"
-    private val serviceUuid = UUID.fromString("0000fe9f-0000-1000-8000-00805f9b34fb")
+    // Custom 128-bit service UUID. Do NOT use 0xFE9F/0xFE2C: those are Google
+    // assigned UUIDs and make Nearby/Fast Pair services treat the phone as a
+    // Google accessory, triggering unwanted pairing prompts.
+    private val serviceUuid = UUID.fromString("4be2a1e4-da4e-43cc-8052-036c1876c88d")
     private val rfcommUuid = UUID.fromString("a1818100-36ba-48d8-9df2-46823901bc02")
 
     private data class ConnectedPeerChannel(
@@ -119,7 +122,6 @@ class BluetoothMeshTransport(
             startRfcommServer(bluetoothAdapter)
             startBleAdvertising(bluetoothAdapter)
             startBleScanning(bluetoothAdapter)
-            checkBondedDevices(bluetoothAdapter)
             startPeriodicRetry()
             onStateChanged("RUNNING")
             true
@@ -454,17 +456,8 @@ class BluetoothMeshTransport(
                 val device = result.device ?: return
                 val record = result.scanRecord
                 val hasServiceUuid = record?.serviceUuids.orEmpty().contains(ParcelUuid(serviceUuid))
-                val deviceName = try {
-                    device.name ?: record?.deviceName ?: ""
-                } catch (e: SecurityException) {
-                    try {
-                        record?.deviceName ?: ""
-                    } catch (_: SecurityException) {
-                        ""
-                    }
-                }
-                val hasZungaName = deviceName.contains("Zunga", ignoreCase = true)
-                if (!hasServiceUuid && !hasZungaName) return
+                // Only devices advertising the Rede Zunga service are candidates.
+                if (!hasServiceUuid) return
 
                 discoveredDevices[device.address] = device
                 connectToDevice(device, device.address)
@@ -492,26 +485,6 @@ class BluetoothMeshTransport(
                 } catch (_: Exception) {
                 }
                 delay(SCAN_PAUSE_MS)
-            }
-        }
-    }
-
-    private fun checkBondedDevices(bluetoothAdapter: BluetoothAdapter) {
-        val bonded = try {
-            bluetoothAdapter.bondedDevices.orEmpty()
-        } catch (e: SecurityException) {
-            Log.w(tag, "Sem permissão para listar dispositivos emparelhados", e)
-            emptySet()
-        }
-        bonded.forEach { device ->
-            val name = try {
-                device.name ?: ""
-            } catch (e: SecurityException) {
-                ""
-            }
-            if (name.contains("Zunga", ignoreCase = true)) {
-                discoveredDevices[device.address] = device
-                connectToDevice(device, device.address)
             }
         }
     }
